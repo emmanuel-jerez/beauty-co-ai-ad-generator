@@ -1,0 +1,30 @@
+{
+  "description": "Project Git, secret-output, and Codex-guidance guardrails.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(git rev-parse --show-toplevel)/.codex/hooks/pre-tool-use.mjs\"",
+            "timeout": 10,
+            "statusMessage": "Checking repository command policy"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(git rev-parse --show-toplevel)/.codex/hooks/stop-validation.mjs\"",
+            "timeout": 120,
+            "statusMessage": "Validating Codex guidance changes"
+          }
+        ]
+      }
+    ]
+  }
+}

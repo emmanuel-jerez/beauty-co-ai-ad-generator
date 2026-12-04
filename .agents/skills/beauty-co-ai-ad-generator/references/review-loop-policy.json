@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "mr_handoff": {
+    "required_fields": [
+      "iid",
+      "title",
+      "description",
+      "source_ref",
+      "target_ref"
+    ]
+  },
+  "comparison_metadata": {
+    "required_fields": ["diff_stat", "changed_paths", "commit_log"]
+  },
+  "thresholds": {
+    "max_iterations_without_human": 6,
+    "max_architecture_resets_without_human": 2,
+    "same_mechanism_consecutive_findings_before_stop": 2,
+    "consecutive_non_defect_iterations_before_stop": 3,
+    "convergence_checkpoint_before_iteration": 4
+  },
+  "iteration_control": {
+    "continue_on": "ACTIONABLE_FEEDBACK",
+    "stop_on": "NO_ACTIONABLE_FEEDBACK",
+    "post_stop_actions": {
+      "review_result_checkpoint": false,
+      "mr_verdict_update": false,
+      "confirming_reviewer": false
+    }
+  },
+  "action_resolution": {
+    "owner": "parent",
+    "assessment_field": "convergence_assessment",
+    "resolved_action_field": "resolved_action",
+    "reset_inputs": {
+      "requires_valid_history_packet": true,
+      "requires_current_source_sha_match": true,
+      "counter_field": "architecture_resets_completed",
+      "threshold_field": "max_architecture_resets_without_human",
+      "capacity_rule": "counter_below_threshold"
+    },
+    "transitions": [
+      {
+        "assessment": "stable",
+        "resolved_action": "continue_review"
+      },
+      {
+        "assessment": "design_reset_required",
+        "reset_eligible": true,
+        "resolved_action": "perform_design_reset"
+      },
+      {
+        "assessment": "design_reset_required",
+        "reset_eligible": false,
+        "resolved_action": "request_human_decision"
+      },
+      {
+        "assessment": "human_decision_required",
+        "resolved_action": "request_human_decision"
+      }
+    ]
+  },
+  "history_packet": {
+    "required_fields": [
+      "iteration",
+      "architecture_resets_completed",
+      "initial_source_sha",
+      "initial_diff_stat",
+      "current_source_sha",
+      "current_diff_stat",
+      "finding_classes_and_dispositions",
+      "settled_claims",
+      "convergence_assessment"
+    ],
+    "reviewer_fields": [
+      "iteration",
+      "finding_classes_and_dispositions",
+      "settled_claims"
+    ],
+    "field_types": {
+      "iteration": "positive_integer",
+      "architecture_resets_completed": "non_negative_integer",
+      "initial_source_sha": "commit_sha",
+      "initial_diff_stat": "non_empty_text",
+      "current_source_sha": "commit_sha",
+      "current_diff_stat": "non_empty_text",
+      "finding_classes_and_dispositions": "non_empty_text",
+      "settled_claims": "non_empty_text",
+      "convergence_assessment": "assessment_label"
+    },
+    "convergence_assessments": [
+      "stable",
+      "design_reset_required",
+      "human_decision_required"
+    ]
+  }
+}

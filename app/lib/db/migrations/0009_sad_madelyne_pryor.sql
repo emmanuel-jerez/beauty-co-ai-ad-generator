@@ -1,0 +1,2 @@
+ALTER TABLE "generation_provider_operations" ADD COLUMN "execution_authority_hash" text DEFAULT repeat('0', 64) NOT NULL;--> statement-breakpoint
+ALTER TABLE "generation_provider_operations" ADD CONSTRAINT "generation_provider_operations_authority_hash_check" CHECK ("generation_provider_operations"."execution_authority_hash" ~ '^[0-9a-f]{64}$');

@@ -1,0 +1,54 @@
+{
+  "autoMemoryEnabled": false,
+  "permissions": {
+    "allow": [
+      "Bash(pnpm build)",
+      "Bash(pnpm lint:*)",
+      "Bash(pnpm format:check:*)",
+      "Bash(pnpm agent:check)",
+      "Bash(pnpm agent:garden:*)",
+      "Bash(pnpm check:dependency-waivers:*)",
+      "Bash(pnpm install --frozen-lockfile)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git show:*)",
+      "Bash(git branch --show-current)",
+      "Bash(git fetch origin:*)",
+      "Bash(git worktree list:*)",
+      "Bash(project-devctl gitlab-mr read:*)",
+      "Bash(project-devctl gitlab-mr pipelines:*)",
+      "Bash(project-devctl gitlab-mr jobs:*)"
+    ],
+    "deny": []
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/git-guard.mjs\""
+          },
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/bws-guard.mjs\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/stop-validation.mjs\"",
+            "timeout": 120,
+            "statusMessage": "Validating shared agent guidance changes"
+          }
+        ]
+      }
+    ]
+  }
+}

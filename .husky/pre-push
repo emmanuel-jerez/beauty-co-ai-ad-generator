@@ -1,0 +1,6 @@
+# Git exports GIT_DIR and friends to hooks; unset them so git subprocesses
+# spawned by the steps below (e.g. from tests) resolve the repository by
+# discovery instead of operating on this repo's gitdir.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+pnpm test:coverage
+pnpm build

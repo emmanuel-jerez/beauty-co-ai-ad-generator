@@ -1,0 +1,30 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": {
+    "deploymentEnabled": {
+      "main": false
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/cron/outbox-dispatch",
+      "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/cron/image-enrichment",
+      "schedule": "* * * * *"
+    },
+    {
+      "path": "/api/cron/retrieval-projection",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/storage-expiry",
+      "schedule": "0 * * * *"
+    },
+    {
+      "path": "/api/cron/generation-launch",
+      "schedule": "* * * * *"
+    }
+  ]
+}

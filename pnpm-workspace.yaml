@@ -1,0 +1,54 @@
+packages: []
+
+# Build-script allowlist: pnpm refuses dependency lifecycle scripts unless a
+# package is listed here with `true`. Add entries deliberately, one at a time,
+# when an install warns about a blocked build — never wholesale.
+allowBuilds:
+  # Downloads the sentry-cli binary that uploads production source maps at
+  # build time (vite.config.ts / react-router.config.ts).
+  "@sentry/cli": true
+  # Workflow SDK receives SWC's platform package through optional dependencies.
+  # Its postinstall only verifies that binary and otherwise shells out to npm to
+  # download a WASM fallback, which this pnpm-only repository must not permit.
+  "@swc/core": false
+  # Workflow's Vercel transport can use cbor-extract's optional native fast
+  # path, but cbor-x has a JavaScript fallback and does not require a local
+  # node-gyp selection step for correctness.
+  cbor-extract: false
+  # Vite's bundler; its install script links the platform-native binary.
+  esbuild: true
+
+auditConfig:
+  # Dated GHSA waivers only: each entry carries a review date, why it is
+  # acceptable, and the condition for removing it. Fresh empty ledger at
+  # bootstrap — see docs/dependency-policy.md.
+  ignoreGhsas: []
+
+# Exact-version overrides for transitive dependencies, each with a reason.
+overrides:
+  # Workflow 4.8.2's world adapters still request undici ^7.16.0. Pin only
+  # those two adapters to the first 7.x patch for GHSA-4cwx-7wf7-3272; do not
+  # disturb the unrelated 6.x and 8.x consumers. Remove when both adapters
+  # declare >=7.29.0.
+  "@workflow/world-local>undici": 7.29.0
+  "@workflow/world-vercel>undici": 7.29.0
+  # Workflow core requests nanoid ^5.1.5. Pin that edge to the first patch for
+  # GHSA-28wg-ghj8-5hjv; PostCSS intentionally remains on its separate 3.x
+  # line. Remove when @workflow/core declares >=5.1.16.
+  "@workflow/core>nanoid": 5.1.16
+  # ajv 8.18.0 requests fast-uri ^3.0.0 and resolves 3.1.5, reached only
+  # through the shadcn CLI's development-time dependencies. Pin that edge to
+  # the first release-aged patch for GHSA-5jgf-p345-68v8, GHSA-f65p-4m7j-42xc,
+  # GHSA-fph4-wmhf-6fwf, and GHSA-jqff-g426-hqxp. Remove when ajv declares
+  # >=3.1.6.
+  "ajv>fast-uri": 3.1.6
+
+blockExoticSubdeps: true
+
+# Refuse to install package versions younger than 7 days. Mitigates
+# publish-then-yank supply-chain attacks (Shai-Hulud, event-stream-style)
+# where malicious releases are typically caught and removed within days.
+minimumReleaseAge: 10080
+# Dated exclusions only (e.g. an approved security patch that must land inside
+# the 7-day window), each with its release date and a removal date.
+minimumReleaseAgeExclude: []

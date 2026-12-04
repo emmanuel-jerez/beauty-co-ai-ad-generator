@@ -1,0 +1,18 @@
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+
+[features]
+# Repository sessions neither generate nor inject automatic memory.
+memories = false
+# Keep project specialist collaboration explicit and bounded by the cap below.
+multi_agent = true
+
+[memories]
+generate_memories = false
+use_memories = false
+
+[agents]
+max_concurrent_threads_per_session = 3
+
+[sandbox_workspace_write]
+network_access = false

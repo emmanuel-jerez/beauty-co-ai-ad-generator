@@ -1,0 +1,95 @@
+# ── API keys, tokens, credentials ────────────────────────────────────
+credentials.json
+service-account*.json
+*-credentials.json
+*-secret*.json
+token.json
+tokens.json
+auth.json
+secrets.yaml
+secrets.yml
+secrets.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# ── Env files (non-sensitive config only may be committed via .env.example) ──
+.env
+.env.local
+.env.*.local
+
+# ── Neon / Postgres ──────────────────────────────────────────────────
+*.sql.bak
+*.dump
+# The migration-rehearsal job's branch-id handoff from script to
+# after_script; only ever exists inside a CI workspace.
+.migration-rehearsal-branch.json
+# The deploy-preview job's connection-string handoff from the resolver to the
+# Vercel CLI. Written owner-only and deleted the moment it is read, but a
+# credential that reaches a working tree must never be committable.
+.preview-database-url
+
+# ── Drizzle ──────────────────────────────────────────────────────────
+drizzle/meta/_journal.json.bak
+
+# ── Vite ─────────────────────────────────────────────────────────────
+dist/
+.vite/
+
+# ── Vercel ───────────────────────────────────────────────────────────
+.vercel/
+
+# ── Node ─────────────────────────────────────────────────────────────
+node_modules/
+.npm/
+.yarn/
+.pnpm-store/
+
+# ── OS files ─────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ── IDE / editor ─────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ── Logs & temp ──────────────────────────────────────────────────────
+*.log
+tmp/
+temp/
+coverage/
+
+# ── Playwright ───────────────────────────────────────────────────────
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/
+
+# ── React Router ─────────────────────────────────────────────────────
+/.react-router/
+/build/
+
+# ── Clerk configuration (can include secrets) ────────────────────────
+# `.clerk/.tmp/keyless.json` holds a provisioned secret key, and `clerk.lock`
+# is the lock the same flow takes. `pnpm dev` disables keyless provisioning
+# (see the `dev` script), so neither should appear — these entries are the
+# backstop for a command that runs the dev server another way.
+/.clerk/
+/clerk.lock
+
+# ── Sentry config file ───────────────────────────────────────────────
+.env.sentry-build-plugin
+
+# ── Claude Code ──────────────────────────────────────────────────────
+.claude/settings.local.json
+CLAUDE.local.md
+
+# ── Local Vercel artifacts (`vercel link` / `vercel env pull`) ───────
+.vercel
+.env*
+/.swc

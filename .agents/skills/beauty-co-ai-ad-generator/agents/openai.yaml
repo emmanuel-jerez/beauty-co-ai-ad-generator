@@ -1,0 +1,7 @@
+interface:
+  display_name: "Beauty Co. AI Ad Generator"
+  short_description: "Apply this repo's shared rules and workflows"
+  default_prompt: "Use $beauty-co-ai-ad-generator to follow this repository's shared rules, product invariants, and GitLab workflows."
+
+policy:
+  allow_implicit_invocation: true

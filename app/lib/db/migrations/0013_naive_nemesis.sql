@@ -1,0 +1,4 @@
+ALTER TABLE "generation_provider_operations" DROP CONSTRAINT "generation_provider_operations_success_check";--> statement-breakpoint
+ALTER TABLE "generation_provider_operations" ADD COLUMN "result" jsonb;--> statement-breakpoint
+ALTER TABLE "generation_provider_operations" ADD CONSTRAINT "generation_provider_operations_result_check" CHECK ("generation_provider_operations"."status" = 'succeeded' OR "generation_provider_operations"."result" IS NULL);--> statement-breakpoint
+ALTER TABLE "generation_provider_operations" ADD CONSTRAINT "generation_provider_operations_success_check" CHECK ("generation_provider_operations"."status" <> 'succeeded' OR ("generation_provider_operations"."provider_response_id" IS NOT NULL AND "generation_provider_operations"."usage" IS NOT NULL AND "generation_provider_operations"."result" IS NOT NULL));

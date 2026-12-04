@@ -1,0 +1,884 @@
+# Two kinds of pipeline, one delivery authority.
+#
+# Merge-request pipelines run the two merge gates and nothing else. They need
+# no CI/CD variables and no secrets, and that is a property to preserve: MR
+# pipelines run for unprotected refs, where a protected variable is withheld
+# and an unprotected one would be exposed to any branch.
+#
+# `verify` is the independent pre-merge gate: every check that guards a merge
+# runs today on a developer or agent machine through the Git hooks, so it only
+# proves that *that* checkout passes. This job installs from a frozen lockfile
+# in a clean container and runs the aggregate gate against the exact commit
+# being merged.
+#
+# `migration-validation` is the second merge gate, and it exists because
+# `verify` cannot answer either of its questions. It applies the committed
+# migrations to a throwaway Postgres container, which is the only way to learn
+# that the generated SQL is SQL this Postgres accepts — a malformed CHECK
+# expression or an over-long identifier passes generation and fails on apply.
+# It then regenerates from the schema and fails if anything new appears, which
+# catches the schema change whose migration was never generated. It holds no
+# credentials: the service container trusts local connections, and the
+# database dies with the job.
+#
+# Pipelines on `main` — in practice, the merge commit itself — rerun both
+# gates and then carry the delivery chain (product brief §22.1):
+#
+#   deploy-preview ─────────────────────────────→ preview-smoke ──↘
+#   migration-validation ──→ migration-rehearsal ──→ preview-migration ↗  ↓
+#            │                        └────────────────────────────────↘  ↓
+#   verify ──┴──────→ deploy-production-candidate ──→ production-migration (manual)
+#                                  └────────────────────→ production-promote ←┘
+#
+# The two write-proof jobs thread into the preview stage without changing any
+# edge above, so they are drawn on their own rather than crowded into it:
+#
+#   preview-migration ──→ preview-write-marker ──→ preview-smoke ──→ preview-write-proof
+#
+# The marker sits between the migration and the smoke because it has to be in
+# place before the sign-in overwrites it. The proof hangs off the smoke with
+# nothing waiting on it: it is the one job in the chain that gates nothing.
+#
+# `deploy-preview` ships the merge commit to a Vercel preview deployment and
+# `preview-smoke` drives the authenticated Playwright suite against it: the
+# auth wall, the deployed security headers, `private, no-store` behind the
+# wall, the robots.txt deny-all, both cron routes answering 401, and a real
+# Clerk sign-in reaching home with no CSP violation. The preview environment
+# carries the development Clerk instance, which is the only kind that issues
+# the Testing Tokens the sign-in uses.
+#
+# That sign-in writes a real `users` row, which is why `deploy-preview` also
+# decides which database the deployment it creates will reach: it resolves the
+# pinned preview Neon branch through `scripts/preview-database.ts` and passes
+# that connection string to the one deployment. Until 2026-08-25 the database it
+# reached was *production's*, because one Vercel variable covered Production and
+# Preview together — though no such row was ever found there, across the
+# twenty-five pushes to `main` between this job arriving and that being fixed.
+# Why not is unsettled; see docs/production-data.md. The Vercel-side fix was made
+# by hand that day; this job is what stops the repository depending on a
+# dashboard row it cannot see.
+#
+# `preview-migration` keeps that branch's schema level with the committed
+# migrations, before the smoke reads it. The branch was cloned from production
+# that same day and is a snapshot, not a follower — the manual button migrates
+# production and nothing else — so without this job the first migration through
+# the button would leave every later preview failing on a missing column, and
+# the button itself blocked behind a red smoke. It waits for the rehearsal so
+# that a repeating red here has exactly one meaning; see the job.
+#
+# `preview-write-marker` and `preview-write-proof` bracket the smoke and prove
+# the deployment it drove actually read the branch this pipeline chose. The
+# marker stamps the smoke user's row with a synthetic timestamp before the
+# sign-in; the proof fails afterwards if the stamp is still there. Neither can
+# say which database the deployment used instead — only that it was not this
+# one — and the proof gates nothing, because a preview deployment on the wrong
+# non-production database says nothing about production's schema. See the jobs.
+#
+# `migration-rehearsal` answers the question neither merge gate can: do the
+# committed migrations apply to *production data*? It creates a copy-on-write
+# Neon branch of the production branch, applies the committed migrations to
+# it with the same node-postgres transport the real migration uses, and
+# deletes the branch in `after_script` regardless of outcome, with a one-hour
+# `expires_at` as the backstop for a runner that dies first. Main pipelines
+# only by design: its
+# NEON_API_KEY is a masked+protected variable, so merge-request pipelines —
+# which run for unprotected refs — stay credential-free.
+#
+# `production-migration` is the controlled production migration stage
+# (invariant 11 in docs/AGENTS.md): the only thing anywhere that may change
+# the production schema. It is manual — a person presses play, once the smoke
+# is green and the production candidate is staged — and `allow_failure: false`
+# keeps the pipeline visibly waiting until they do, which is the honest status
+# for a merge that has not been delivered. The job runs
+# `pnpm db:migrate:prod`, whose gate
+# (app/lib/db/production-migrate.server.ts) re-verifies from the inside that
+# this is a manual job on protected `main` pointed at the database
+# PRODUCTION_DATABASE_HOST names, so neither a copied variable set nor a
+# mis-scoped one can migrate anything from anywhere else.
+#
+# `production-promote` assigns the exact staged candidate that was built from
+# this commit to the production domain — after, never before, the migration
+# has run. Failed required checks block promotion by construction: promote
+# needs the candidate and the migration, the migration needs both the smoke
+# and the successfully staged candidate, and the candidate needs both merge
+# gates.
+#
+# `dependency-waiver-expiry` is the scheduled job: a release-age waiver in
+# `pnpm-workspace.yaml` goes stale on a date, not on a commit, so no merge
+# gate can catch it. Deliberately not part of `verify` — a waiver expiring at
+# midnight would otherwise redden every open merge request the next morning
+# for something none of their authors did. See docs/dependency-policy.md.
+# The schedule itself is an operator action in GitLab (Build → Pipeline
+# schedules), targeting `main`.
+#
+# CI/CD variables the delivery chain needs (README § Delivery records the
+# operator setup; none is needed by the merge gates): VERCEL_TOKEN,
+# VERCEL_ORG_ID and VERCEL_PROJECT_ID, the development-instance
+# CLERK_PUBLISHABLE_KEY and CLERK_SECRET_KEY, E2E_CLERK_USER_EMAIL,
+# VERCEL_AUTOMATION_BYPASS_SECRET when deployment protection is on, the
+# NEON_API_KEY (project-scoped), NEON_PROJECT_ID, and
+# NEON_PRODUCTION_BRANCH_ID that `migration-rehearsal`, `deploy-preview`,
+# `preview-migration`, `preview-write-marker`, and `preview-write-proof` share,
+# plus the NEON_PREVIEW_BRANCH_ID every one of those but the rehearsal
+# reads — all four deliberately *not* environment-scoped to `production`,
+# because none of those jobs may ever declare that environment — and, scoped
+# to the `production` environment so only the two jobs declaring it receive
+# them (migration uses both; promote immediately removes both before any tool
+# starts): DATABASE_URL and PRODUCTION_DATABASE_HOST. Nothing here may ever
+# migrate *production* except that one gated job; the merge gates' database
+# work happens entirely inside a container they create and destroy, the
+# rehearsal migrates only the ephemeral branch its own create call returned,
+# and `preview-migration` only the pinned preview branch the resolver has
+# already refused to mistake for production's. `preview-write-marker` and
+# `preview-write-proof` migrate nothing at all: they reach the same pinned
+# preview branch through the same resolver, to write one column of one row and
+# to read it back.
+
+stages:
+  - test
+  - preview
+  - production
+
+workflow:
+  rules:
+    # The merge gate. Also the only pipeline a branch gets: a push to a
+    # non-default branch matches nothing below, so an open MR never has a
+    # duplicate branch pipeline racing its MR pipeline.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    # Pushes to `main`, which in practice means the merge commit itself.
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # Tags and every other branch push: no pipeline.
+    - when: never
+
+variables:
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+  # The Vercel CLI is deployment tooling, so it follows the 14-day high-risk
+  # gate in docs/dependency-policy.md; it is invoked with `pnpm dlx` at an
+  # exact pin rather than installed as a devDependency, because only the three
+  # delivery jobs ever run it and every local install would otherwise carry it.
+  VERCEL_CLI_VERSION: "58.7.1"
+
+default:
+  # Infrastructure flakes only, for every job and for the same reason: a retry
+  # must never be able to turn a real failure green. A failing lint, test,
+  # build, smoke, or migration cannot be retried away, and neither can an
+  # expired waiver.
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+
+# GitLab can cache only paths below the checkout, so pnpm's content-addressed
+# store lives here in CI rather than under the runner user's home directory.
+# The lockfile hash invalidates changed dependencies, and the explicit
+# protection-status prefix keeps unprotected merge requests from ever writing
+# a cache that protected `main` can consume. GitLab's project-level protected-
+# cache suffix is useful defense in depth, not the boundary this file relies on.
+#
+# `migration-validation` is the one writer because it finishes quickly and is
+# the dependency for the sequential delivery chain. Every other installing job
+# restores without re-uploading the same store. A miss changes no behavior:
+# the existing frozen install downloads the complete dependency set.
+.pnpm-cache-pull:
+  variables:
+    PNPM_CONFIG_STORE_DIR: "$CI_PROJECT_DIR/.pnpm-store"
+  cache:
+    key:
+      files:
+        - pnpm-lock.yaml
+      prefix: "pnpm-node24-$CI_COMMIT_REF_PROTECTED"
+    paths:
+      - .pnpm-store/
+    policy: pull
+
+.pnpm-cache-pull-push:
+  variables:
+    PNPM_CONFIG_STORE_DIR: "$CI_PROJECT_DIR/.pnpm-store"
+  cache:
+    key:
+      files:
+        - pnpm-lock.yaml
+      prefix: "pnpm-node24-$CI_COMMIT_REF_PROTECTED"
+    paths:
+      - .pnpm-store/
+    policy: pull-push
+
+# Playwright maps one package version to one browser revision. Keep the cache
+# key's version synchronized with the exact package pin; `preview-smoke` checks
+# that invariant before install so a dependency bump cannot silently reuse the
+# wrong key. The install command still provisions Linux system dependencies on
+# every run and downloads Chromium in full when this cache is absent.
+.pnpm-and-playwright-cache:
+  variables:
+    PNPM_CONFIG_STORE_DIR: "$CI_PROJECT_DIR/.pnpm-store"
+    PLAYWRIGHT_BROWSERS_PATH: "$CI_PROJECT_DIR/.cache/ms-playwright"
+    PLAYWRIGHT_CACHE_VERSION: "1.62.1"
+  cache:
+    - key:
+        files:
+          - pnpm-lock.yaml
+        prefix: "pnpm-node24-$CI_COMMIT_REF_PROTECTED"
+      paths:
+        - .pnpm-store/
+      policy: pull
+    - key: "playwright-linux-${PLAYWRIGHT_CACHE_VERSION}-${CI_COMMIT_REF_PROTECTED}"
+      paths:
+        - .cache/ms-playwright/
+      policy: pull-push
+
+verify:
+  extends: .pnpm-cache-pull
+  stage: test
+  # The full image, not `-slim`: gate stages shell out to `git`, and the slim
+  # images ship without a `git` binary. GitLab clones through the runner
+  # helper image, so a missing `git` here would surface only once the gate
+  # reached that stage.
+  image: node:24-bookworm
+  timeout: 15m
+  variables:
+    # Full history, not GitLab's default shallow clone, so history-dependent
+    # checks joining the gate in later MRs never silently downgrade to a
+    # weaker pass than the one the Git hooks run locally.
+    GIT_DEPTH: "0"
+  before_script:
+    - corepack enable pnpm
+    - pnpm install --frozen-lockfile
+  script:
+    # Typecheck, the Effect language-service diagnostics, and the
+    # coverage-floored test suites run here rather than inside `pnpm build` so a
+    # clean container proves what the local hooks split across pre-commit
+    # (typecheck via lint-staged) and pre-push (coverage). `pnpm build` stays the
+    # aggregate gate the hooks run, and stays the exact script graph
+    # `check-vercel-deploy-config.mjs` pins for Vercel — a check that has nothing
+    # to say about migrations does not belong inside that pin.
+    # This dependency-free preflight runs before application checks or build
+    # code. The Vercel deploy jobs run the same checker before invoking the
+    # CLI, so an invalid package-script graph never reaches a remote builder.
+    - node scripts/check-vercel-deploy-config.mjs
+    - pnpm typecheck
+    - pnpm check:effect-diagnostics
+    - pnpm test:coverage
+    - pnpm build
+  rules:
+    # Never in the daily scheduled pipeline. A scheduled run is a branch
+    # pipeline on `main`, so `$CI_COMMIT_BRANCH` is set there and the
+    # default-branch rule below would otherwise match it — putting the full
+    # gate in front of an answer that takes seconds, and letting an unrelated
+    # failure redden a pipeline whose red is supposed to mean exactly one
+    # thing: an expired waiver.
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+migration-validation:
+  extends: .pnpm-cache-pull-push
+  stage: test
+  image: node:24-bookworm
+  timeout: 15m
+  services:
+    # Matches the major version the Neon branches run (17.10 as of this MR) and
+    # ships pgvector, which the Phase 3 fingerprint migration needs (product
+    # brief §27.13), so a constraint Postgres 17 rejects fails here rather than
+    # on a real database. Revisit when Neon moves the project to a new major.
+    - name: pgvector/pgvector:pg17
+      alias: postgres
+  variables:
+    GIT_DEPTH: "0"
+    POSTGRES_DB: migration_validation
+    # No password anywhere, deliberately: `trust` means this container needs no
+    # credential, so none has to be written into this file or a CI variable.
+    # The container is reachable only from this job's network and is discarded
+    # when the job ends.
+    POSTGRES_HOST_AUTH_METHOD: trust
+    DATABASE_URL: "postgresql://postgres@postgres:5432/migration_validation"
+  before_script:
+    # `variables:` above is not the last word on `DATABASE_URL`: a project- or
+    # group-level CI/CD variable of the same name outranks a job's own, and
+    # since the delivery chain landed, a production `DATABASE_URL` really does
+    # exist in this project's settings (environment-scoped to `production`,
+    # which this job must never be). Assert the address is this job's
+    # container before anything connects, so this job's guarantee holds
+    # against settings that live outside this file. The value is never echoed.
+    - |
+      case "$DATABASE_URL" in
+        postgresql://postgres@postgres:5432/migration_validation) ;;
+        *)
+          echo "Refusing to run: DATABASE_URL is not this job's service container." >&2
+          exit 1
+          ;;
+      esac
+    - corepack enable pnpm
+    - pnpm install --frozen-lockfile
+    # The `pg` devDependency is load-bearing here, and not because of the probe
+    # below. drizzle-kit picks its driver by what is installed, preferring `pg`
+    # and falling back to `@neondatabase/serverless`, which speaks only Neon's
+    # WebSocket protocol and cannot reach a plain Postgres container. With `pg`
+    # present drizzle-kit logs "Using 'pg' driver for database querying" and
+    # connects over TCP; without it, this job's `db:migrate` fails. Do not drop
+    # `pg` to simplify this probe — see docs/dependency-policy.md.
+    #
+    # Services start in parallel with the job, so the container may still be
+    # running initdb. Wait for it to answer a real query rather than for its
+    # port to open: the entrypoint listens before it has finished creating the
+    # database.
+    - |
+      for attempt in $(seq 1 30); do
+        if node -e "const {Client}=require('pg');const c=new Client(process.env.DATABASE_URL);c.connect().then(()=>c.query('select 1')).then(()=>c.end()).then(()=>process.exit(0)).catch(()=>process.exit(1));" 2>/dev/null; then
+          echo "postgres is answering queries"
+          break
+        fi
+        if [ "$attempt" -eq 30 ]; then
+          echo "postgres did not become ready within 30 attempts" >&2
+          exit 1
+        fi
+        sleep 1
+      done
+  script:
+    # 1. The committed migrations apply cleanly, from nothing, in order —
+    #    including the pgvector extension, which drizzle-kit cannot create and
+    #    scripts/db-migrate.ts therefore ensures before applying the folder.
+    #    stdin is closed here for the same reason as below: a drizzle-kit prompt
+    #    with nowhere to read from should fail the job in seconds rather than
+    #    hold it open until the timeout.
+    - pnpm db:migrate < /dev/null
+    # 2. The schema and the migrations agree. Regeneration writes a new
+    #    migration only when the two have drifted; stdin is closed so a
+    #    drizzle-kit rename prompt fails the job instead of hanging it.
+    - pnpm db:generate < /dev/null
+    - |
+      if [ -n "$(git status --porcelain -- app/lib/db/migrations)" ]; then
+        echo "Schema and migrations have drifted: regenerating produced a change." >&2
+        echo "Run 'pnpm db:generate' locally and commit the result." >&2
+        git status --porcelain -- app/lib/db/migrations >&2
+        exit 1
+      fi
+      echo "Schema and committed migrations agree."
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ── Delivery chain: `main` pipelines only, from here down. ──────────────────
+
+deploy-preview:
+  extends: .pnpm-cache-pull
+  stage: preview
+  image: node:24-bookworm
+  timeout: 15m
+  # No `needs`, so the upload starts the moment the pipeline does: Vercel
+  # builds remotely while `verify` runs here, and nothing downstream of this
+  # deployment can reach production without passing every gate anyway.
+  #
+  # This job used to record that no Vercel environment value ever lands on this
+  # runner, because the build happens remotely where the runtime secrets already
+  # live. That is no longer true and the trade was deliberate: the job now
+  # resolves the preview Neon branch's connection string and passes it to this
+  # one deployment with `-e`. What is given up is a runner that held no runtime
+  # credential; what is bought is that the *pipeline* decides which database a
+  # preview deployment reads, instead of a hand-made dashboard row nothing in
+  # this repository knew about. The value is a non-production branch and the ref
+  # is protected `main`, which is what makes the trade acceptable — and
+  # scripts/preview-database.ts refuses to resolve anything that looks like
+  # production before the string exists at all.
+  needs: []
+  before_script:
+    # Uses Node builtins only and must run before corepack or the Vercel CLI:
+    # the remote build never starts with an unreviewed package-script graph.
+    - node scripts/check-vercel-deploy-config.mjs
+    - corepack enable pnpm
+    # The Neon trio is the same set `migration-rehearsal` needs, plus the pinned
+    # preview branch. All are masked/protected, so a merge-request pipeline —
+    # which runs for unprotected refs — receives none of them and this job never
+    # runs there.
+    - |
+      missing=""
+      [ -n "${VERCEL_TOKEN:-}" ] || missing="$missing VERCEL_TOKEN"
+      [ -n "${VERCEL_ORG_ID:-}" ] || missing="$missing VERCEL_ORG_ID"
+      [ -n "${VERCEL_PROJECT_ID:-}" ] || missing="$missing VERCEL_PROJECT_ID"
+      [ -n "${NEON_API_KEY:-}" ] || missing="$missing NEON_API_KEY"
+      [ -n "${NEON_PROJECT_ID:-}" ] || missing="$missing NEON_PROJECT_ID"
+      [ -n "${NEON_PRODUCTION_BRANCH_ID:-}" ] || missing="$missing NEON_PRODUCTION_BRANCH_ID"
+      [ -n "${NEON_PREVIEW_BRANCH_ID:-}" ] || missing="$missing NEON_PREVIEW_BRANCH_ID"
+      if [ -n "$missing" ]; then
+        echo "Missing CI/CD variable(s):$missing — see README § Delivery for the operator setup." >&2
+        exit 1
+      fi
+    - pnpm install --frozen-lockfile
+  script:
+    # Every refusal is enforced inside the CLI (scripts/preview-database.ts,
+    # unit-tested): protected `main` push pipelines only, both branch ids pinned
+    # and distinct, and a branch Neon describes as production's — the same id,
+    # the default branch, a protected branch, or a root branch — is refused
+    # before its connection string is ever fetched.
+    - pnpm run preview:database-url .preview-database-url
+    # GitLab echoes the literal source line of each command and never its
+    # expansion, so neither of the next two lines puts the connection string in
+    # the job log. The file is owner-only and deleted the moment it is read.
+    - preview_database_url="$(cat .preview-database-url)"
+    - rm -f .preview-database-url
+    - url="$(pnpm dlx vercel@${VERCEL_CLI_VERSION} deploy --yes --token "$VERCEL_TOKEN" -e DATABASE_URL="$preview_database_url" | tail -n 1)"
+    - |
+      case "$url" in
+        https://*) ;;
+        *)
+          echo "vercel deploy did not print a deployment URL; got: $url" >&2
+          exit 1
+          ;;
+      esac
+    - echo "E2E_BASE_URL=$url" > deploy-preview.env
+    - echo "Preview deployment ready at $url"
+  after_script:
+    # Runs on success, failure, cancel, and timeout alike. The workspace is
+    # discarded either way, but a credential should not outlive the two lines
+    # that needed it just because the job died between them.
+    - rm -f .preview-database-url
+  artifacts:
+    reports:
+      dotenv: deploy-preview.env
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+preview-smoke:
+  extends: .pnpm-and-playwright-cache
+  stage: preview
+  image: node:24-bookworm
+  timeout: 15m
+  needs:
+    - job: deploy-preview
+      artifacts: true
+    # The schema has to be level before the sign-in writes to it; see the job.
+    - preview-migration
+    # The write marker has to be in place before the sign-in overwrites it; see
+    # `preview-write-marker`. This edge implies the one above — the marker job
+    # needs `preview-migration` too — and the explicit one stays because it is
+    # the safety edge, pinned and reasoned about on its own.
+    - preview-write-marker
+  before_script:
+    - corepack enable pnpm
+    # The Clerk pair here is the *development* instance — the only kind that
+    # issues Testing Tokens — which is also what the preview environment
+    # serves. E2E_CLERK_USER_EMAIL names the dedicated smoke user whose
+    # public_metadata carries an access scope. The bypass secret is checked
+    # separately below because it is conditional: required only while the
+    # Vercel project has deployment protection enabled.
+    - |
+      missing=""
+      [ -n "${E2E_BASE_URL:-}" ] || missing="$missing E2E_BASE_URL"
+      [ -n "${CLERK_PUBLISHABLE_KEY:-}" ] || missing="$missing CLERK_PUBLISHABLE_KEY"
+      [ -n "${CLERK_SECRET_KEY:-}" ] || missing="$missing CLERK_SECRET_KEY"
+      [ -n "${E2E_CLERK_USER_EMAIL:-}" ] || missing="$missing E2E_CLERK_USER_EMAIL"
+      if [ -n "$missing" ]; then
+        echo "Missing variable(s):$missing — see README § Delivery for the operator setup." >&2
+        exit 1
+      fi
+    - |
+      if [ -z "${VERCEL_AUTOMATION_BYPASS_SECRET:-}" ]; then
+        echo "VERCEL_AUTOMATION_BYPASS_SECRET is not set; if deployment protection is enabled on the Vercel project, vercel-bypass-setup will fail before the smoke specs run." >&2
+      fi
+    - pnpm install --frozen-lockfile
+    - |
+      actual_playwright_version="$(pnpm exec playwright --version)"
+      if [ "$actual_playwright_version" != "Version ${PLAYWRIGHT_CACHE_VERSION}" ]; then
+        echo "PLAYWRIGHT_CACHE_VERSION must match the installed Playwright version; expected ${PLAYWRIGHT_CACHE_VERSION}, got $actual_playwright_version." >&2
+        exit 1
+      fi
+    - pnpm exec playwright install --with-deps chromium
+  script:
+    - pnpm test:e2e
+  artifacts:
+    # Deployed mode disables Playwright traces and its HTML reporter because
+    # they can retain the derived Vercel bypass cookie and Clerk session state.
+    # Retain only visual failure diagnostics, never a whole result directory
+    # containing deployment credentials or authenticated session material.
+    when: always
+    paths:
+      - test-results/**/*.png
+      - test-results/**/*.webm
+    expire_in: 1 week
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+migration-rehearsal:
+  extends: .pnpm-cache-pull
+  stage: preview
+  image: node:24-bookworm
+  timeout: 15m
+  # The production-data rehearsal behind the manual button. `migration-validation`
+  # proves the committed migrations are SQL an *empty* Postgres accepts; this
+  # job proves they apply to production data: it creates a copy-on-write Neon
+  # branch of the production branch (pinned by NEON_PRODUCTION_BRANCH_ID),
+  # applies the committed migrations to that branch, and reports the result.
+  # It runs unconditionally rather than behind `rules:changes`, because
+  # pending-ness is a property of the production schema, not of this merge's
+  # diff: a superseded pipeline whose button was never pressed leaves
+  # migrations pending that no changed file in the next merge announces.
+  # Drizzle's migrator no-ops cheaply when nothing is pending.
+  #
+  # Deliberately NOT `environment: production` — this job never sees the
+  # production DATABASE_URL, and scripts/check-delivery-pipeline-config.mjs
+  # fails the build if it ever declares that environment. Its only credential
+  # is the project-scoped NEON_API_KEY, masked and protected, so
+  # merge-request pipelines (unprotected refs) can never receive it.
+  needs:
+    - migration-validation
+  before_script:
+    - corepack enable pnpm
+    - |
+      missing=""
+      [ -n "${NEON_API_KEY:-}" ] || missing="$missing NEON_API_KEY"
+      [ -n "${NEON_PROJECT_ID:-}" ] || missing="$missing NEON_PROJECT_ID"
+      [ -n "${NEON_PRODUCTION_BRANCH_ID:-}" ] || missing="$missing NEON_PRODUCTION_BRANCH_ID"
+      if [ -n "$missing" ]; then
+        echo "Missing CI/CD variable(s):$missing — see README § Delivery for the operator setup." >&2
+        exit 1
+      fi
+    - pnpm install --frozen-lockfile
+  script:
+    # The refusals are enforced inside the CLI (scripts/migration-rehearsal.ts,
+    # unit-tested): it runs only in a push pipeline on protected main, touches
+    # only a create response that is a fresh child of the pinned production
+    # branch, and never echoes the API key or the returned connection URI.
+    - pnpm db:rehearse < /dev/null
+  after_script:
+    # Runs on success, failure, cancel, and timeout alike, and deletes only
+    # the branch id the create call recorded (a branch already removed by its
+    # TTL counts as deleted). after_script cannot fail the job, so the
+    # one-hour `expires_at` on every created branch stays the enforcement;
+    # this is the prompt path.
+    - corepack enable pnpm
+    - pnpm db:rehearse:cleanup
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+preview-migration:
+  extends: .pnpm-cache-pull
+  stage: preview
+  image: node:24-bookworm
+  timeout: 15m
+  # Applies the committed migrations to the long-lived preview Neon branch
+  # before `preview-smoke` drives a deployment against it. That branch was
+  # cloned from production on 2026-08-25 and is a snapshot, not a follower: the
+  # manual button migrates production and nothing else, so left alone the
+  # branch would sit on that day's schema forever, and the first migration
+  # through the button would leave every later preview failing on a missing
+  # column — a symptom that reads like a code fault and is not one — while
+  # blocking the button itself behind a red smoke. Migrating here, in the
+  # pipeline that introduces a migration, also means the smoke exercises new
+  # code against the schema that code expects rather than the old one.
+  #
+  # Unconditional, for the reason the rehearsal gives: pending-ness is a
+  # property of the branch's schema, not of this merge's diff. Drizzle applies
+  # only what is pending, in one transaction, and no-ops cheaply otherwise.
+  #
+  # Ordered behind `migration-rehearsal` on purpose. Both apply the same SQL, so
+  # without this edge a migration that cannot apply would redden two jobs at
+  # once and the second would be named for preview rather than for migrations.
+  # With it, a red here that survives a retry means exactly one thing: the
+  # migrations apply to a copy of production data but not to preview's own — a
+  # preview-data problem whose remedy is the reset lever README § Delivery
+  # describes (a single red can still be a connection timeout, which is why the
+  # retry comes first), and never a reason to press the production button. The
+  # cost is that the smoke waits on the
+  # rehearsal chain as well as on the remote Vercel build; on an ordinary merge
+  # the two run side by side and finish in the same few minutes.
+  #
+  # Deliberately NOT `environment: production`, like the rehearsal: the only
+  # credential here is the project-scoped NEON_API_KEY, and the connection
+  # string it resolves is the preview branch's, held in-process and never
+  # written to a file or a log.
+  needs:
+    - migration-rehearsal
+  before_script:
+    - corepack enable pnpm
+    - |
+      missing=""
+      [ -n "${NEON_API_KEY:-}" ] || missing="$missing NEON_API_KEY"
+      [ -n "${NEON_PROJECT_ID:-}" ] || missing="$missing NEON_PROJECT_ID"
+      [ -n "${NEON_PRODUCTION_BRANCH_ID:-}" ] || missing="$missing NEON_PRODUCTION_BRANCH_ID"
+      [ -n "${NEON_PREVIEW_BRANCH_ID:-}" ] || missing="$missing NEON_PREVIEW_BRANCH_ID"
+      if [ -n "$missing" ]; then
+        echo "Missing CI/CD variable(s):$missing — see README § Delivery for the operator setup." >&2
+        exit 1
+      fi
+    - pnpm install --frozen-lockfile
+  script:
+    # Every refusal is the resolver's (scripts/preview-database.ts, unit-tested):
+    # protected main push pipelines only, both branch ids pinned and distinct,
+    # and a branch Neon describes as production's refused before its connection
+    # string exists. scripts/preview-migration.ts then migrates only what that
+    # resolver returned and redacts the connection string out of any failure.
+    # stdin is closed so a driver prompt fails the job rather than holding it.
+    - pnpm db:migrate:preview < /dev/null
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+preview-write-marker:
+  extends: .pnpm-cache-pull
+  stage: preview
+  image: node:24-bookworm
+  timeout: 10m
+  # First half of the proof that a preview deployment reads the database this
+  # pipeline chose for it.
+  # `deploy-preview` passes the resolved connection string with `vercel deploy
+  # -e`, and whether a per-deployment value outranks a project-level Vercel row
+  # of the same name is undocumented. Today both name the same branch, so
+  # preview lands correctly either way — the gap is that an `-e` silently
+  # ignored looks exactly like one that works, so the day that row is re-scoped
+  # the pipeline would stay green while preview moved.
+  #
+  # This job stamps the smoke user's `users.updated_at` with a fixed, obviously
+  # synthetic marker; `preview-write-proof` fails after the smoke if the marker
+  # is still there. The marker is what makes it this pipeline's evidence: the
+  # sign-in refreshes that row only when it is absent or a day stale, so two
+  # merges in one day would otherwise leave the second pipeline reading the
+  # first one's write. See scripts/preview-write-proof.ts.
+  #
+  # A job of its own rather than a step in `preview-migration`, even though both
+  # want the same credential and the same connection: a red `preview-migration`
+  # has one documented remedy, and it is resetting the preview branch from its
+  # parent — a complete overwrite. A marker failure must not be able to be read
+  # as that.
+  #
+  # Deliberately NOT `environment: production`, like the rehearsal and the
+  # preview migration: the only credential here is the project-scoped
+  # NEON_API_KEY, and the connection string it resolves is the preview branch's,
+  # held in-process and never written to a file or a log.
+  needs:
+    - preview-migration
+  before_script:
+    - corepack enable pnpm
+    - |
+      missing=""
+      [ -n "${NEON_API_KEY:-}" ] || missing="$missing NEON_API_KEY"
+      [ -n "${NEON_PROJECT_ID:-}" ] || missing="$missing NEON_PROJECT_ID"
+      [ -n "${NEON_PRODUCTION_BRANCH_ID:-}" ] || missing="$missing NEON_PRODUCTION_BRANCH_ID"
+      [ -n "${NEON_PREVIEW_BRANCH_ID:-}" ] || missing="$missing NEON_PREVIEW_BRANCH_ID"
+      [ -n "${E2E_CLERK_USER_EMAIL:-}" ] || missing="$missing E2E_CLERK_USER_EMAIL"
+      if [ -n "$missing" ]; then
+        echo "Missing CI/CD variable(s):$missing — see README § Delivery for the operator setup." >&2
+        exit 1
+      fi
+    - pnpm install --frozen-lockfile
+  script:
+    # Every refusal is the resolver's (scripts/preview-database.ts, unit-tested).
+    # This half writes one column of one row, selected by the smoke user's own
+    # email, and refuses to continue if more than one row matched.
+    # stdin is closed so a driver prompt fails the job rather than holding it.
+    - pnpm preview:write-marker < /dev/null
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+preview-write-proof:
+  extends: .pnpm-cache-pull
+  stage: preview
+  image: node:24-bookworm
+  timeout: 10m
+  # Second half: the marker `preview-write-marker` planted must be gone, which
+  # it can only be if the deployment the smoke just signed into wrote to the
+  # branch `deploy-preview` resolved. Because the marker job gates the smoke,
+  # this job can never run against a branch nobody stamped — there is no
+  # bootstrap case and nothing is carried between pipelines.
+  #
+  # Nothing needs this job, and that is deliberate. A red here says preview
+  # deployments may be reading a database other than the one the pipeline chose
+  # — which cannot be production's, because a non-production deployment refuses
+  # to serve that (app/lib/db/deployment-database.server.ts) — so it has no
+  # bearing on whether production's schema should move. The pipeline goes red
+  # and the person at the manual button sees it; blocking the button on it would
+  # only add a way delivery stalls for something production does not have.
+  #
+  # Two `main` pipelines overlapping can red this job for a third reason: the
+  # later pipeline's marker lands after the earlier one's smoke, erasing the
+  # evidence. A retry of the trio clears it, and README § Delivery already asks
+  # for superseded pipelines to be cancelled rather than raced.
+  needs:
+    - preview-smoke
+  before_script:
+    - corepack enable pnpm
+    - |
+      missing=""
+      [ -n "${NEON_API_KEY:-}" ] || missing="$missing NEON_API_KEY"
+      [ -n "${NEON_PROJECT_ID:-}" ] || missing="$missing NEON_PROJECT_ID"
+      [ -n "${NEON_PRODUCTION_BRANCH_ID:-}" ] || missing="$missing NEON_PRODUCTION_BRANCH_ID"
+      [ -n "${NEON_PREVIEW_BRANCH_ID:-}" ] || missing="$missing NEON_PREVIEW_BRANCH_ID"
+      [ -n "${E2E_CLERK_USER_EMAIL:-}" ] || missing="$missing E2E_CLERK_USER_EMAIL"
+      if [ -n "$missing" ]; then
+        echo "Missing CI/CD variable(s):$missing — see README § Delivery for the operator setup." >&2
+        exit 1
+      fi
+    - pnpm install --frozen-lockfile
+  script:
+    # Read-only, and it says where the write did land rather than where it did
+    # not: it has no credential for any other database and acquires none.
+    - pnpm preview:write-proof < /dev/null
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+deploy-production-candidate:
+  stage: production
+  image: node:24-bookworm
+  timeout: 15m
+  # Gated on the merge gates but not the smoke: `--skip-domain` stages a
+  # production build at its own URL without assigning the domain, so building
+  # it in parallel with the smoke costs nothing and promotion still cannot
+  # happen until everything upstream of `production-promote` is green.
+  needs:
+    - verify
+    - migration-validation
+  before_script:
+    - node scripts/check-vercel-deploy-config.mjs
+    - corepack enable pnpm
+    - |
+      missing=""
+      [ -n "${VERCEL_TOKEN:-}" ] || missing="$missing VERCEL_TOKEN"
+      [ -n "${VERCEL_ORG_ID:-}" ] || missing="$missing VERCEL_ORG_ID"
+      [ -n "${VERCEL_PROJECT_ID:-}" ] || missing="$missing VERCEL_PROJECT_ID"
+      if [ -n "$missing" ]; then
+        echo "Missing CI/CD variable(s):$missing — see README § Delivery for the operator setup." >&2
+        exit 1
+      fi
+  script:
+    - url="$(pnpm dlx vercel@${VERCEL_CLI_VERSION} deploy --prod --skip-domain --yes --token "$VERCEL_TOKEN" | tail -n 1)"
+    - |
+      case "$url" in
+        https://*) ;;
+        *)
+          echo "vercel deploy did not print a deployment URL; got: $url" >&2
+          exit 1
+          ;;
+      esac
+    - echo "CANDIDATE_URL=$url" > deploy-production.env
+    - echo "Staged production candidate at $url (not yet receiving traffic)"
+  artifacts:
+    reports:
+      dotenv: deploy-production.env
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+production-migration:
+  extends: .pnpm-cache-pull
+  stage: production
+  image: node:24-bookworm
+  timeout: 10m
+  # The controlled production migration stage (invariant 11): manual (the
+  # `when: manual` lives in this job's rules) because a person decides when
+  # production's schema moves, `allow_failure: false` so an undelivered merge
+  # shows as a waiting pipeline rather than a green one. To merge without
+  # delivering, leave it un-run (and cancel the pipeline when the next merge
+  # supersedes it) — the next promotion carries every commit since the last.
+  allow_failure: false
+  needs:
+    - verify
+    - migration-validation
+    # The informed-button edge:
+    # the person deciding whether to migrate production knows the committed
+    # migrations already applied cleanly to an ephemeral branch of production
+    # data, not just to an empty container.
+    - migration-rehearsal
+    - preview-smoke
+    # A migration with no deployable application waiting behind it can leave
+    # production's schema ahead of the application serving traffic. The manual
+    # button therefore stays blocked until this exact commit's production build
+    # succeeds. Its URL artifact is for promote, not for this job.
+    - job: deploy-production-candidate
+      artifacts: false
+  # The `production` environment is what scopes DATABASE_URL and
+  # PRODUCTION_DATABASE_HOST to this job and `production-promote`; promote
+  # removes both before starting any tool. No other job may declare it. The
+  # resource group serializes production actions across pipelines — one at a
+  # time, but not in commit order, so a superseded pipeline's migration button
+  # can still promote an older candidate afterwards. Cancel a superseded
+  # pipeline instead of pressing its button; GitLab's prevent-outdated-
+  # deployment-jobs setting (on by default, both jobs declare `environment:
+  # production`) is the mechanical backstop, and README § Delivery tells the
+  # operator to confirm it.
+  environment: production
+  resource_group: production
+  before_script:
+    - corepack enable pnpm
+    - pnpm install --frozen-lockfile
+  script:
+    # Every refusal below is also enforced inside the CLI itself
+    # (app/lib/db/production-migrate.server.ts), where it is unit-tested; this
+    # job just makes the environment expectations explicit. The gate requires
+    # GitLab CI, a manual job, a push pipeline on protected main, and a
+    # DATABASE_URL whose host PRODUCTION_DATABASE_HOST confirms.
+    - pnpm db:migrate:prod < /dev/null
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+
+production-promote:
+  stage: production
+  image: node:24-bookworm
+  timeout: 5m
+  # Runs on its own once the migration succeeds: the human gate is the
+  # migration button, and a candidate that passed every check plus a migrated
+  # schema is exactly the state promotion exists for. Needing both jobs is
+  # what "failed required checks block promotion" means mechanically.
+  needs:
+    - job: deploy-production-candidate
+      artifacts: true
+    - production-migration
+  environment: production
+  resource_group: production
+  before_script:
+    # Sharing the production environment keeps GitLab's outdated-deployment
+    # protection on both serialized jobs, but also injects the migration-only
+    # database variables here. `unset` is a shell builtin and deliberately the
+    # first command: no package or deployment executable inherits them.
+    - unset DATABASE_URL PRODUCTION_DATABASE_HOST
+    - corepack enable pnpm
+    - |
+      missing=""
+      [ -n "${VERCEL_TOKEN:-}" ] || missing="$missing VERCEL_TOKEN"
+      [ -n "${CANDIDATE_URL:-}" ] || missing="$missing CANDIDATE_URL"
+      if [ -n "$missing" ]; then
+        echo "Missing variable(s):$missing — the candidate artifact or the operator setup did not arrive." >&2
+        exit 1
+      fi
+  script:
+    # Repeat the boundary on the exact third-party subprocess so later setup
+    # cannot accidentally re-export the migration credentials.
+    - env -u DATABASE_URL -u PRODUCTION_DATABASE_HOST pnpm dlx vercel@${VERCEL_CLI_VERSION} promote "$CANDIDATE_URL" --yes --token "$VERCEL_TOKEN"
+    - echo "Promoted $CANDIDATE_URL to production"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+dependency-waiver-expiry:
+  stage: test
+  image: node:24-bookworm-slim
+  timeout: 5m
+  # Installs nothing, and calls `node` rather than the `pnpm
+  # check:dependency-waivers` script humans use. The checker reads two files
+  # using Node builtins and imports no package, so an install would only buy
+  # this job a second way to go red — and `pnpm run` performs one implicitly
+  # when `node_modules` is absent, which would make that second way an
+  # invisible one. A daily job whose red means exactly one thing is worth more
+  # than a `before_script` consistent with its neighbour.
+  script:
+    - node scripts/check-dependency-waiver-expiry.mjs
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"

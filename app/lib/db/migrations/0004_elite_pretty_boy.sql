@@ -1,0 +1,1 @@
+ALTER TABLE "assets" ADD CONSTRAINT "assets_permanent_approved_check" CHECK ("assets"."retention_class" <> 'permanent' OR "assets"."reference_status" IN ('approved', 'superseded'));

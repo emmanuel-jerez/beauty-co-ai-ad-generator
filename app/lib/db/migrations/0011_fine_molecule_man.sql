@@ -1,0 +1,2 @@
+ALTER TABLE "generation_workflows" DROP CONSTRAINT "generation_workflows_launch_state_check";--> statement-breakpoint
+ALTER TABLE "generation_workflows" ADD CONSTRAINT "generation_workflows_launch_state_check" CHECK (("generation_workflows"."status" = 'queued' AND "generation_workflows"."execution_binding_kind" IN ('unassigned', 'acknowledged')) OR ("generation_workflows"."status" IN ('running', 'completed') AND "generation_workflows"."execution_binding_kind" = 'owned') OR "generation_workflows"."status" IN ('cancel-requested', 'failed', 'cancelled'));

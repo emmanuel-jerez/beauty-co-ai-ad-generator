@@ -1,0 +1,3790 @@
+import { sql } from "drizzle-orm";
+import {
+  bigint,
+  boolean,
+  check,
+  customType,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  type PgTableExtraConfigValue,
+  text,
+  timestamp,
+  unique,
+  uniqueIndex,
+  uuid,
+} from "drizzle-orm/pg-core";
+
+import type { ApprovalId, ApprovalStatus } from "~/schemas/approval";
+import type {
+  AssetDerivativeContentType,
+  AssetDerivativeKind,
+  AssetProcessingStatus,
+  AssetPurpose,
+  AssetReferenceStatus,
+  AssetRetentionClass,
+  Sha256Checksum,
+} from "~/schemas/asset";
+import type { AuditMetadata } from "~/schemas/audit";
+import type {
+  ConceptCooldownId,
+  ConceptOutcome,
+  ReuseAuthorizationId,
+} from "~/schemas/creative-memory";
+import type {
+  ExportContentType,
+  ExportFormatKey,
+  ExportId,
+  ExportPathname,
+  ExportStatus,
+} from "~/schemas/export";
+import type {
+  GeneratedOutputPathname,
+  GenerationAttemptId,
+  GenerationAttemptStatus,
+  GenerationBriefContext,
+  GenerationCandidateDirection,
+  GenerationDeliverableKind,
+  GenerationEvaluation,
+  GenerationOutputContent,
+  GenerationOutputFileContentType,
+  GenerationOutputFileId,
+  GenerationOutputFileKind,
+  GenerationOutputId,
+  GenerationProviderOperationId,
+  GenerationProviderOperationKind,
+  GenerationProviderOperationResult,
+  GenerationProviderOperationStatus,
+  GenerationSourceId,
+  GenerationSourceKind,
+  GenerationSourcePurpose,
+  GenerationSourceSelectionMethod,
+  GenerationUsage,
+  GenerationWorkflowId,
+} from "~/schemas/generation";
+import type {
+  AudienceId,
+  BrandRuleId,
+  ClaimRuleId,
+  ClaimRuleKind,
+  ConfigVersionLabel,
+  EmbeddingDistanceFunction,
+  FunnelId,
+  GenerationPolicyConfig,
+  GenerationPolicyId,
+  GovernedRecordStatus,
+  GovernedVersionStatus,
+  ModelRouteId,
+  ModelRouteKey,
+  ModelRouteParameters,
+  ModelRouteVersionId,
+  ProductId,
+  PromptTemplateId,
+  PromptVersionId,
+} from "~/schemas/generation-config";
+import type {
+  ImageRepresentationId,
+  ImageRepresentationJobId,
+  ImageRepresentationJobStatus,
+  ImageRepresentationKind,
+  ImageRepresentationUsage,
+  ImageVisualProfile,
+} from "~/schemas/image-representation";
+import type {
+  ExactCopyCohortId,
+  ExactCopyCohortStatus,
+  ExactCopyHashId,
+  ExactCopyHashValue,
+  FingerprintSubject,
+  GenerationFingerprintId,
+  NoveltyConceptKey,
+  NoveltyDecisionId,
+  NoveltyDecisionStage,
+  NoveltyEvidence,
+  NoveltyOutcome,
+  NoveltyReservationId,
+  NoveltyReservationStatus,
+} from "~/schemas/novelty";
+import type {
+  OutboxEventId,
+  OutboxEventType,
+  OutboxIdempotencyKey,
+  OutboxPayload,
+} from "~/schemas/outbox";
+import type {
+  ProviderIngestionStatus,
+  RetrievalEnvironment,
+  RetrievalProjectionClaimId,
+  RetrievalProjectionDesiredState,
+  RetrievalProjectionId,
+  RetrievalProjectionOperationId,
+  RetrievalProjectionOperationKind,
+  RetrievalProjectionOperationStatus,
+  RetrievalProjectionStatus,
+  VectorStoreId,
+} from "~/schemas/retrieval-projection";
+import type {
+  BlobUploadIntentId,
+  DerivativePathname,
+  QuarantinePathname,
+  StorageContentType,
+  UploadExpirationClaimId,
+} from "~/schemas/storage";
+import type {
+  WorkflowBusinessStatus,
+  WorkflowExecutionBindingKind,
+  WorkflowStepOperationId,
+} from "~/schemas/workflow";
+
+/**
+ * Drizzle schema — the single source of truth for this database's structure.
+ *
+ * Migrations are generated from this file (`pnpm db:generate`) and never
+ * written by hand, so a change here is a schema change and nothing else is.
+ *
+ * This began as the Phase 1 slice — the table Clerk synchronization writes,
+ * the two tables that record what happened and what still has to happen, and
+ * the short-lived reservation that binds a browser upload to server
+ * authority — and it grows with the phase that reads each table. Phase 2 adds
+ * the asset-ingestion domain: `assets`, one uploaded reference moving through
+ * the §10 lifecycle toward the Library, and `asset_derivatives`, the safe
+ * rasters processing re-encodes for the UI.
+ *
+ * `users` is an identity mirror rather than a business record — Clerk is the
+ * authority on who exists and what they may do, and this row exists so that
+ * later tables (audit actor, authorship, approvals) have a stable foreign key
+ * that survives a Clerk identifier changing. `audit_events` is the append-only
+ * history of material actions, `outbox_events` is the transactional outbox
+ * invariant 9 requires, and `blob_upload_intents` owns only the private storage
+ * handshake and quarantine expiry. The rest of the brief's §20 model arrives
+ * with the phase that reads it.
+ *
+ * Nothing here stores a role or a scope, and that is deliberate. Authorization
+ * reads `accessScopes` from the verified Clerk session token
+ * (`app/lib/auth/access-scopes.ts`), so there is no row in this database whose
+ * staleness could grant or withhold access.
+ *
+ * Conventions, applied uniformly so later tables have a pattern to follow:
+ *
+ * - Surrogate `uuid` primary keys generated by Postgres. Clerk's identifiers
+ *   are stored beside them as unique columns rather than used as keys: they
+ *   belong to another system, and a foreign key fan-out onto a vendor's
+ *   identifier is expensive to unwind if that vendor ever changes.
+ * - `timestamptz` everywhere. A naive timestamp column is a bug waiting for
+ *   the first daylight-saving boundary.
+ * - Anything Postgres can enforce is enforced in Postgres: uniqueness,
+ *   referential integrity, and CHECK constraints for state validity. A
+ *   TypeScript guard is not a substitute, because the database is reachable
+ *   from migrations, psql, and every future service.
+ * - Constraints and indexes are named explicitly. Generated names are stable
+ *   in practice but unreadable in an error message, and an error message is
+ *   where a constraint does its teaching.
+ *
+ * The one deliberate exception to "enforced in Postgres" is `updated_at`.
+ * Drizzle refreshes it on every UPDATE it issues, reading the Postgres clock so
+ * it can never land before `created_at`, but a hand-run UPDATE in psql leaves it
+ * stale. Enforcing it in the database would take a trigger, and a trigger means
+ * a hand-written migration, which this repository does not allow — migrations
+ * are generated (see rules/db.md). So read the column as "when the application
+ * last wrote this row", not as an audit fact. Audit facts get their own
+ * append-only table, and later tables should copy this column as-is rather than
+ * treating it as a guarantee.
+ */
+
+/**
+ * One row per person, written on first sign-in and refreshed from Clerk at
+ * most once a day. Never created by signup: public signup is disabled, so a row
+ * here means someone accepted an invitation.
+ */
+export const users = pgTable(
+  "users",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    clerkUserId: text("clerk_user_id").notNull(),
+    email: text("email").notNull(),
+    displayName: text("display_name"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      // Refreshed by the ORM, from the Postgres clock — see the note on
+      // `updated_at` in this file's header for what that does and does not
+      // guarantee.
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    unique("uq_users_clerk_user_id").on(t.clerkUserId),
+    // One person, one row. Clerk already refuses two accounts on one address,
+    // so a collision here means a stale row survived a delete-and-reinvite —
+    // which is worth failing loudly rather than silently owning two identities
+    // for one human.
+    unique("uq_users_email").on(t.email),
+    check("users_clerk_user_id_check", sql`btrim(${t.clerkUserId}) <> ''`),
+    // Stored lowercase and trimmed so uniqueness above actually means one
+    // person: without it, `Ada@example.com` and `ada@example.com` are two
+    // rows. The shape test is deliberately loose — Postgres is not the place
+    // to litigate RFC 5322, and the domain allowlist is Clerk's job (brief
+    // §5), kept out of the schema so changing it is configuration and not a
+    // migration.
+    check(
+      "users_email_check",
+      sql`${t.email} = lower(btrim(${t.email})) AND ${t.email} LIKE '%_@_%.__%'`,
+    ),
+    check(
+      "users_display_name_check",
+      sql`${t.displayName} IS NULL OR btrim(${t.displayName}) <> ''`,
+    ),
+  ],
+);
+
+/**
+ * One reference file, from the moment its upload is prepared to its life as an
+ * approved Library reference — or its end as a rejection (product brief §10,
+ * §13).
+ *
+ * The row carries three independent dimensions rather than one status column,
+ * because §13 says so and because they genuinely move independently: where the
+ * *bytes* are (`processing_status`), where the asset stands with the *Library*
+ * (`reference_status`), and how long it is meant to *live*
+ * (`retention_class`). Collapsing them would make "ready but declined" and
+ * "approved and later superseded" unrepresentable without inventing compound
+ * states.
+ *
+ * What Postgres enforces here is the states and their cross-column
+ * consistency; what it cannot enforce without a trigger — and triggers mean
+ * hand-written migrations this repository does not allow — is the *transition*
+ * between two legal states. The transition maps in `app/schemas/asset.ts` are
+ * that authority, state-changing writes guard on the expected current value,
+ * and the database suite proves the CHECKs bite.
+ *
+ * Deliberately absent, so their absence is a decision rather than an
+ * oversight:
+ *
+ * - **`workflow_status` (§13).** Its vocabulary (`draft`, `queued`, `running`,
+ *   …) describes a *generation* workflow, and §20 gives generation its own
+ *   tables. Ingestion progress is fully spoken for by `processing_status`.
+ *   The column arrives with the Phase 3 domain that reads it, per this
+ *   repository's rule that the schema grows with the phase that reads each
+ *   table.
+ * - **File Search state (§15).** Which vector store holds an approved
+ *   reference, under which vendor file id, is deferred to MR-06, whose vendor
+ *   mechanism is still gated on an operator comparison. Guessing the shape now
+ *   would be a premise, not a design.
+ */
+export const assets = pgTable(
+  "assets",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** Who uploaded it (§18.3's uploader record). Authorship, never authority. */
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    /** Why it was uploaded — §10.1's intended purpose, validated at prepare. */
+    purpose: text("purpose").$type<AssetPurpose>().notNull(),
+    /**
+     * What the uploader called it. Display material for the Library UI and for
+     * the non-visual treatment documents get (D-8); pathnames stay
+     * server-generated, so this never touches storage layout.
+     */
+    originalFilename: text("original_filename").notNull(),
+    /** The declared type the upload allowlist admitted (§10.1). */
+    contentType: text("content_type").$type<StorageContentType>().notNull(),
+    /** Measured size of the original object, recorded at upload completion. */
+    sizeInBytes: bigint("size_in_bytes", { mode: "number" }),
+    /**
+     * The checksum of record: an app-computed SHA-256, written by processing.
+     * Never a Blob or multipart ETag, which is not a content hash (D-8, §14).
+     */
+    checksumSha256: text("checksum_sha256").$type<Sha256Checksum>(),
+    /** Original dimensions, as sharp measured them during processing. */
+    pixelWidth: integer("pixel_width"),
+    pixelHeight: integer("pixel_height"),
+    /**
+     * `uploading → quarantined → processing → ready / rejected` (invariant 3).
+     * The vocabulary's source of truth is `app/schemas/asset.ts`; SQL cannot
+     * import it, so the CHECK repeats the values and the test suites assert
+     * the two never drift.
+     */
+    processingStatus: text("processing_status")
+      .$type<AssetProcessingStatus>()
+      .notNull()
+      .default("uploading"),
+    /** Why the pipeline refused it. Required exactly when `rejected`. */
+    processingRejectionReason: text("processing_rejection_reason"),
+    /** `none | candidate | approved | rejected | superseded` (§13). */
+    referenceStatus: text("reference_status")
+      .$type<AssetReferenceStatus>()
+      .notNull()
+      .default("none"),
+    /**
+     * `temporary` by default (invariant 1); `permanent` is granted by the
+     * explicit approval that admits the asset into the Library, never by
+     * iteration, download, or export (invariant 2).
+     */
+    retentionClass: text("retention_class")
+      .$type<AssetRetentionClass>()
+      .notNull()
+      .default("temporary"),
+    /** The approval facts §13 requires: when, and by which human. */
+    approvedAt: timestamp("approved_at", { withTimezone: true }),
+    approvedByUserId: uuid("approved_by_user_id"),
+    /** When a temporary asset stops being kept. Consumed by the Phase 4 sweep. */
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    /**
+     * The approved reference that replaced this one. Present exactly while the
+     * source is `superseded`; the replacement remains its own independently
+     * governed asset, so this is lineage rather than ownership.
+     */
+    supersededByAssetId: uuid("superseded_by_asset_id"),
+    /**
+     * Where a promoted reference came from (Phase 4, §6.2, §13 `promoted to
+     * Library`): the exact generated output version and, for an image, the
+     * exact generated file. Only Library material has a generated origin — a
+     * workflow input never does — and a named file is held to its output by
+     * the composite key below. Lineage in both directions is this one key
+     * read two ways; the generated bytes stay at their own pathname (§14).
+     */
+    generatedFromOutputId: uuid(
+      "generated_from_output_id",
+    ).$type<GenerationOutputId>(),
+    generatedFromOutputFileId: uuid(
+      "generated_from_output_file_id",
+    ).$type<GenerationOutputFileId>(),
+    /**
+     * When the asset was removed. Removal is a soft fact here so that
+     * de-indexing and reconciliation (invariant 4) still have a row to read;
+     * audit history explains who and why.
+     */
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      // Refreshed by the ORM, from the Postgres clock — see the note on
+      // `updated_at` in this file's header for what that does and does not
+      // guarantee.
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_assets_created_by_user_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.approvedByUserId],
+      foreignColumns: [users.id],
+      name: "fk_assets_approved_by_user_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.supersededByAssetId],
+      foreignColumns: [t.id],
+      name: "fk_assets_superseded_by_asset_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generatedFromOutputId],
+      foreignColumns: [generationOutputs.id],
+      name: "fk_assets_generated_from_output_id",
+    }).onDelete("restrict"),
+    // A named generated file is a file of the named output, proven through
+    // the file's composite identity rather than trusted from two columns.
+    foreignKey({
+      columns: [t.generatedFromOutputFileId, t.generatedFromOutputId],
+      foreignColumns: [
+        generationOutputFiles.id,
+        generationOutputFiles.generationOutputId,
+      ],
+      name: "fk_assets_generated_from_output_file",
+    }).onDelete("restrict"),
+    // One generated file becomes at most one Library asset.
+    unique("uq_assets_generated_from_output_file_id").on(
+      t.generatedFromOutputFileId,
+    ),
+    check(
+      "assets_generated_origin_check",
+      sql`${t.generatedFromOutputFileId} IS NULL OR ${t.generatedFromOutputId} IS NOT NULL`,
+    ),
+    // Promotion makes Library material, never a workflow input (invariant 2).
+    check(
+      "assets_generated_origin_purpose_check",
+      sql`${t.generatedFromOutputId} IS NULL OR ${t.purpose} = 'library_reference'`,
+    ),
+    index("idx_assets_generated_from_output").on(t.generatedFromOutputId),
+    check(
+      "assets_purpose_check",
+      sql`${t.purpose} IN ('library_reference', 'workflow_input')`,
+    ),
+    // A temporary workflow input is never Library material (plan initiative
+    // invariants): holding it to `none` here, with the approval constraints
+    // below, makes "workflow inputs cannot become candidates, references, or
+    // permanent" one database fact instead of three review-path promises.
+    check(
+      "assets_workflow_input_reference_check",
+      sql`${t.purpose} <> 'workflow_input' OR ${t.referenceStatus} = 'none'`,
+    ),
+    check(
+      "assets_original_filename_check",
+      sql`btrim(${t.originalFilename}) <> ''`,
+    ),
+    check(
+      "assets_content_type_check",
+      sql`${t.contentType} IN ('image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/gif', 'image/tiff', 'image/svg+xml')`,
+    ),
+    check(
+      "assets_size_check",
+      sql`${t.sizeInBytes} IS NULL OR ${t.sizeInBytes} > 0`,
+    ),
+    check(
+      "assets_checksum_sha256_check",
+      sql`${t.checksumSha256} IS NULL OR ${t.checksumSha256} ~ '^[0-9a-f]{64}$'`,
+    ),
+    // Dimensions travel as a pair: an image with a width and no height is a
+    // measurement that never happened. Not tied to `ready`, because documents
+    // (D-P2-1) would be ready assets with no raster dimensions at all.
+    check(
+      "assets_pixel_dimensions_check",
+      sql`((${t.pixelWidth} IS NULL) = (${t.pixelHeight} IS NULL)) AND (${t.pixelWidth} IS NULL OR (${t.pixelWidth} > 0 AND ${t.pixelHeight} > 0))`,
+    ),
+    check(
+      "assets_processing_status_check",
+      sql`${t.processingStatus} IN ('uploading', 'quarantined', 'processing', 'ready', 'rejected')`,
+    ),
+    // A rejection has to say why, and only a rejection may say why — the same
+    // "no silent loss" rule the outbox applies to `failed`.
+    check(
+      "assets_processing_rejection_check",
+      sql`(${t.processingStatus} = 'rejected') = (${t.processingRejectionReason} IS NOT NULL)`,
+    ),
+    // Nothing is `ready` without the checksum of record. This is what makes
+    // "ready" mean processed, rather than merely renamed.
+    check(
+      "assets_ready_checksum_check",
+      sql`${t.processingStatus} <> 'ready' OR ${t.checksumSha256} IS NOT NULL`,
+    ),
+    check(
+      "assets_reference_status_check",
+      sql`${t.referenceStatus} IN ('none', 'candidate', 'approved', 'rejected', 'superseded')`,
+    ),
+    // Only a `ready` asset may stand anywhere with the Library (invariant 3):
+    // no quarantined or rejected upload can be a candidate, let alone approved.
+    check(
+      "assets_reference_ready_check",
+      sql`${t.referenceStatus} = 'none' OR ${t.processingStatus} = 'ready'`,
+    ),
+    check(
+      "assets_retention_class_check",
+      sql`${t.retentionClass} IN ('temporary', 'permanent')`,
+    ),
+    // The two approval facts travel together: an approval names its approver.
+    check(
+      "assets_approval_pair_check",
+      sql`(${t.approvedAt} IS NULL) = (${t.approvedByUserId} IS NULL)`,
+    ),
+    // Approval facts exist exactly on what was approved — `superseded` keeps
+    // them, because a superseded reference is a former approval, not a
+    // retraction of one.
+    check(
+      "assets_reference_approval_check",
+      sql`(${t.referenceStatus} IN ('approved', 'superseded')) = (${t.approvedAt} IS NOT NULL)`,
+    ),
+    // Admission into the Library is what grants permanence (invariants 1, 2).
+    check(
+      "assets_approved_permanent_check",
+      sql`${t.referenceStatus} NOT IN ('approved', 'superseded') OR ${t.retentionClass} = 'permanent'`,
+    ),
+    // And the converse: explicit approval is the only action that can grant
+    // permanence. Keeping both directions in Postgres makes that an invariant
+    // rather than a promise made only by the Library action (invariants 1, 2).
+    check(
+      "assets_permanent_approved_check",
+      sql`${t.retentionClass} <> 'permanent' OR ${t.referenceStatus} IN ('approved', 'superseded')`,
+    ),
+    // A superseded row always identifies its replacement, and no other state
+    // may retain replacement lineage. The transition writer separately locks
+    // and validates that the target is a current approved reference.
+    check(
+      "assets_superseded_replacement_check",
+      sql`(${t.referenceStatus} = 'superseded') = (${t.supersededByAssetId} IS NOT NULL)`,
+    ),
+    check(
+      "assets_superseded_not_self_check",
+      sql`${t.supersededByAssetId} IS NULL OR ${t.supersededByAssetId} <> ${t.id}`,
+    ),
+    // A permanent asset has no expiry by definition; holding a date anyway
+    // would hand the Phase 4 sweep a contradiction to resolve at 3am.
+    check(
+      "assets_permanent_expiry_check",
+      sql`${t.retentionClass} = 'temporary' OR ${t.expiresAt} IS NULL`,
+    ),
+    // "What did this person upload", and the lookup Postgres performs to
+    // enforce the restricting foreign keys above.
+    index("idx_assets_created_by").on(t.createdByUserId),
+    index("idx_assets_approved_by").on(t.approvedByUserId),
+    index("idx_assets_superseded_by").on(t.supersededByAssetId),
+    // The Library listing: approved references, newest approval first.
+    index("idx_assets_library")
+      .on(t.approvedAt.desc())
+      .where(sql`${t.referenceStatus} = 'approved'`),
+    // The review queue: candidates in arrival order.
+    index("idx_assets_review_queue")
+      .on(t.createdAt)
+      .where(sql`${t.referenceStatus} = 'candidate'`),
+    // The reconciliation sweep's view (§17): assets still owed a terminal
+    // processing state. Partial, so it stays the size of the in-flight set.
+    index("idx_assets_processing_active")
+      .on(t.createdAt)
+      .where(sql`${t.processingStatus} NOT IN ('ready', 'rejected')`),
+  ],
+);
+
+/**
+ * One safe raster the processing sandbox re-encoded from an asset's original
+ * (product brief §10.7–10.8).
+ *
+ * This table is half of invariant 8's enforcement: the UI serves previews only
+ * from rows here, and Postgres holds every row to the three formats §14 lets a
+ * browser render and to the server-generated `previews/{assetId}/{kind}.{ext}`
+ * layout. An original — SVG included — can never be one of these rows, so
+ * "render a derivative" is safe by construction rather than by review.
+ *
+ * The foreign key restricts: deleting an asset while its derivative objects
+ * may still exist in the Blob store would orphan bytes nothing can find
+ * again. Cleanup deletes the objects first, then these rows, then the asset
+ * (§13).
+ */
+export const assetDerivatives = pgTable(
+  "asset_derivatives",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    assetId: uuid("asset_id").notNull(),
+    /** `preview` (full view) or `thumbnail` (list view). */
+    kind: text("kind").$type<AssetDerivativeKind>().notNull(),
+    /** Server-generated, pinned to the previews prefix by the CHECK below. */
+    pathname: text("pathname").$type<DerivativePathname>().notNull(),
+    contentType: text("content_type")
+      .$type<AssetDerivativeContentType>()
+      .notNull(),
+    pixelWidth: integer("pixel_width").notNull(),
+    pixelHeight: integer("pixel_height").notNull(),
+    sizeInBytes: bigint("size_in_bytes", { mode: "number" }).notNull(),
+    /** SHA-256 of the derivative bytes, for §17's storage reconciliation. */
+    checksumSha256: text("checksum_sha256").$type<Sha256Checksum>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.assetId],
+      foreignColumns: [assets.id],
+      name: "fk_asset_derivatives_asset_id",
+    }).onDelete("restrict"),
+    unique("uq_asset_derivatives_pathname").on(t.pathname),
+    // One rendition per kind per asset, which is also what makes a processing
+    // retry idempotent: the same kind recomputes the same row.
+    unique("uq_asset_derivatives_asset_kind").on(t.assetId, t.kind),
+    check(
+      "asset_derivatives_kind_check",
+      sql`${t.kind} IN ('preview', 'thumbnail')`,
+    ),
+    // Exactly the safe raster formats §14 lets the UI render (invariant 8) —
+    // deliberately narrower than the upload allowlist.
+    check(
+      "asset_derivatives_content_type_check",
+      sql`${t.contentType} IN ('image/jpeg', 'image/png', 'image/webp')`,
+    ),
+    // The whole layout in one rule: this asset's previews prefix, named by
+    // kind, with a safe raster extension. A derivative cannot point into
+    // quarantine, at another asset, or at anything §14 would not serve.
+    check(
+      "asset_derivatives_pathname_check",
+      sql`${t.pathname} ~ ('^previews/' || ${t.assetId} || '/' || ${t.kind} || '\\.(jpg|png|webp)$')`,
+    ),
+    check(
+      "asset_derivatives_dimensions_check",
+      sql`${t.pixelWidth} > 0 AND ${t.pixelHeight} > 0`,
+    ),
+    check("asset_derivatives_size_check", sql`${t.sizeInBytes} > 0`),
+    check(
+      "asset_derivatives_checksum_sha256_check",
+      sql`${t.checksumSha256} ~ '^[0-9a-f]{64}$'`,
+    ),
+  ],
+);
+
+/**
+ * One immutable, app-owned representation derived from an approved image.
+ *
+ * The source checksum plus kind and representation version are its lineage.
+ * Prompt, schema, and model-route versions remain separate so an evaluation can
+ * explain exactly what changed. OpenAI is the producer, not the source of
+ * truth: the structured profile and deterministic searchable document live
+ * here, while later File Search rows are replaceable projections.
+ */
+export const assetImageRepresentations = pgTable(
+  "asset_image_representations",
+  {
+    id: uuid("id").$type<ImageRepresentationId>().primaryKey().defaultRandom(),
+    assetId: uuid("asset_id").notNull(),
+    kind: text("kind").$type<ImageRepresentationKind>().notNull(),
+    sourceChecksumSha256: text("source_checksum_sha256")
+      .$type<Sha256Checksum>()
+      .notNull(),
+    representationVersion: text("representation_version").notNull(),
+    schemaVersion: text("schema_version").notNull(),
+    promptVersion: text("prompt_version").notNull(),
+    modelRouteVersion: text("model_route_version").notNull(),
+    /** The deployment-configured model that actually produced this artifact. */
+    model: text("model").notNull(),
+    profile: jsonb("profile").$type<ImageVisualProfile>().notNull(),
+    searchableMarkdown: text("searchable_markdown").notNull(),
+    providerResponseId: text("provider_response_id").notNull(),
+    usage: jsonb("usage").$type<ImageRepresentationUsage>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.assetId],
+      foreignColumns: [assets.id],
+      name: "fk_asset_image_representations_asset_id",
+    }).onDelete("restrict"),
+    unique("uq_asset_image_representations_identity").on(
+      t.assetId,
+      t.sourceChecksumSha256,
+      t.kind,
+      t.representationVersion,
+    ),
+    unique("uq_asset_image_representations_provider_response").on(
+      t.providerResponseId,
+    ),
+    check(
+      "asset_image_representations_kind_check",
+      sql`${t.kind} IN ('visual_profile')`,
+    ),
+    check(
+      "asset_image_representations_checksum_check",
+      sql`${t.sourceChecksumSha256} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      "asset_image_representations_versions_check",
+      sql`${t.representationVersion} ~ '^[a-z0-9][a-z0-9._-]*$' AND ${t.schemaVersion} ~ '^[a-z0-9][a-z0-9._-]*$' AND ${t.promptVersion} ~ '^[a-z0-9][a-z0-9._-]*$' AND ${t.modelRouteVersion} ~ '^[a-z0-9][a-z0-9._-]*$'`,
+    ),
+    check(
+      "asset_image_representations_model_check",
+      sql`btrim(${t.model}) <> ''`,
+    ),
+    check(
+      "asset_image_representations_markdown_check",
+      sql`btrim(${t.searchableMarkdown}) <> ''`,
+    ),
+    check(
+      "asset_image_representations_response_check",
+      sql`btrim(${t.providerResponseId}) <> ''`,
+    ),
+    // The ORM refreshes updated_at on every UPDATE, so this rejects mutation
+    // through the application path just as the append-only audit table does.
+    check(
+      "asset_image_representations_immutable_check",
+      sql`${t.updatedAt} = ${t.createdAt}`,
+    ),
+    index("idx_asset_image_representations_asset").on(t.assetId),
+  ],
+);
+
+/**
+ * Mutable operational state for producing one immutable representation.
+ *
+ * A retry increments `retry_generation` and enqueues a new delivery while this
+ * row keeps the same identity. Provider attempts and failure state therefore
+ * never rewrite the representation artifact they are trying to produce.
+ */
+export const assetImageRepresentationJobs = pgTable(
+  "asset_image_representation_jobs",
+  {
+    id: uuid("id").$type<ImageRepresentationJobId>().primaryKey(),
+    assetId: uuid("asset_id").notNull(),
+    kind: text("kind").$type<ImageRepresentationKind>().notNull(),
+    sourceChecksumSha256: text("source_checksum_sha256")
+      .$type<Sha256Checksum>()
+      .notNull(),
+    representationVersion: text("representation_version").notNull(),
+    status: text("status")
+      .$type<ImageRepresentationJobStatus>()
+      .notNull()
+      .default("pending"),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    retryGeneration: integer("retry_generation").notNull().default(0),
+    resultRepresentationId: uuid(
+      "result_representation_id",
+    ).$type<ImageRepresentationId>(),
+    /** An authored-safe classification key, never a provider message. */
+    lastErrorCode: text("last_error_code"),
+    lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.assetId],
+      foreignColumns: [assets.id],
+      name: "fk_asset_image_representation_jobs_asset_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.resultRepresentationId],
+      foreignColumns: [assetImageRepresentations.id],
+      name: "fk_asset_image_representation_jobs_result_id",
+    }).onDelete("restrict"),
+    unique("uq_asset_image_representation_jobs_identity").on(
+      t.assetId,
+      t.sourceChecksumSha256,
+      t.kind,
+      t.representationVersion,
+    ),
+    check(
+      "asset_image_representation_jobs_kind_check",
+      sql`${t.kind} IN ('visual_profile')`,
+    ),
+    check(
+      "asset_image_representation_jobs_checksum_check",
+      sql`${t.sourceChecksumSha256} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      "asset_image_representation_jobs_version_check",
+      sql`${t.representationVersion} ~ '^[a-z0-9][a-z0-9._-]*$'`,
+    ),
+    check(
+      "asset_image_representation_jobs_status_check",
+      sql`${t.status} IN ('pending', 'processing', 'ready', 'failed')`,
+    ),
+    check(
+      "asset_image_representation_jobs_attempts_check",
+      sql`${t.attemptCount} >= 0 AND ${t.retryGeneration} >= 0`,
+    ),
+    check(
+      "asset_image_representation_jobs_attempt_time_check",
+      sql`(${t.attemptCount} = 0) = (${t.lastAttemptAt} IS NULL)`,
+    ),
+    check(
+      "asset_image_representation_jobs_result_check",
+      sql`(${t.status} = 'ready') = (${t.resultRepresentationId} IS NOT NULL)`,
+    ),
+    check(
+      "asset_image_representation_jobs_failure_check",
+      sql`(${t.status} = 'failed') = (${t.lastErrorCode} IS NOT NULL)`,
+    ),
+    check(
+      "asset_image_representation_jobs_error_code_check",
+      sql`${t.lastErrorCode} IS NULL OR ${t.lastErrorCode} ~ '^[a-z][a-z0-9_]*$'`,
+    ),
+    index("idx_asset_image_representation_jobs_claimable")
+      .on(t.createdAt)
+      .where(sql`${t.status} IN ('pending', 'processing')`),
+    index("idx_asset_image_representation_jobs_asset").on(t.assetId),
+  ],
+);
+
+/**
+ * Environment-specific File Search state for one immutable representation.
+ *
+ * The representation remains the app-owned source of truth. This row says
+ * whether one configured vector store should contain it and records what the
+ * provider was last observed to hold. Including the vector-store identity in
+ * the key lets a configured store replacement coexist with cleanup of the old
+ * store instead of overwriting the only coordinates capable of removing it.
+ */
+export const assetRetrievalProjections = pgTable(
+  "asset_retrieval_projections",
+  {
+    id: uuid("id").$type<RetrievalProjectionId>().primaryKey().defaultRandom(),
+    representationId: uuid("representation_id")
+      .$type<ImageRepresentationId>()
+      .notNull(),
+    environment: text("environment").$type<RetrievalEnvironment>().notNull(),
+    vectorStoreId: text("vector_store_id").$type<VectorStoreId>().notNull(),
+    desiredState: text("desired_state")
+      .$type<RetrievalProjectionDesiredState>()
+      .notNull()
+      .default("present"),
+    status: text("status")
+      .$type<RetrievalProjectionStatus>()
+      .notNull()
+      .default("pending"),
+    providerFileId: text("provider_file_id"),
+    providerVectorStoreFileId: text("provider_vector_store_file_id"),
+    providerIngestionStatus: text(
+      "provider_ingestion_status",
+    ).$type<ProviderIngestionStatus>(),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }),
+    claimId: uuid("claim_id").$type<RetrievalProjectionClaimId>(),
+    claimedAt: timestamp("claimed_at", { withTimezone: true }),
+    /** Authored-safe classification only; provider messages never persist. */
+    lastErrorCode: text("last_error_code"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.representationId],
+      foreignColumns: [assetImageRepresentations.id],
+      name: "fk_asset_retrieval_projections_representation_id",
+    }).onDelete("restrict"),
+    unique("uq_asset_retrieval_projections_identity").on(
+      t.representationId,
+      t.environment,
+      t.vectorStoreId,
+    ),
+    unique("uq_asset_retrieval_projections_provider_file").on(t.providerFileId),
+    check(
+      "asset_retrieval_projections_environment_check",
+      sql`${t.environment} ~ '^[a-z0-9][a-z0-9_-]{0,63}$'`,
+    ),
+    check(
+      "asset_retrieval_projections_vector_store_check",
+      sql`${t.vectorStoreId} ~ '^vs_[A-Za-z0-9_-]+$'`,
+    ),
+    check(
+      "asset_retrieval_projections_desired_state_check",
+      sql`${t.desiredState} IN ('present', 'absent')`,
+    ),
+    check(
+      "asset_retrieval_projections_status_check",
+      sql`${t.status} IN ('pending', 'creating_file', 'attaching', 'indexing', 'ready', 'removing', 'absent', 'failed')`,
+    ),
+    check(
+      "asset_retrieval_projections_provider_ids_check",
+      sql`${t.providerVectorStoreFileId} IS NULL OR ${t.providerFileId} IS NOT NULL`,
+    ),
+    check(
+      "asset_retrieval_projections_ingestion_check",
+      sql`${t.providerIngestionStatus} IS NULL OR ${t.providerVectorStoreFileId} IS NOT NULL`,
+    ),
+    check(
+      "asset_retrieval_projections_ingestion_status_check",
+      sql`${t.providerIngestionStatus} IS NULL OR ${t.providerIngestionStatus} IN ('in_progress', 'completed', 'cancelled', 'failed')`,
+    ),
+    check(
+      "asset_retrieval_projections_ready_check",
+      sql`${t.status} <> 'ready' OR (${t.desiredState} = 'present' AND ${t.providerFileId} IS NOT NULL AND ${t.providerVectorStoreFileId} IS NOT NULL AND ${t.providerIngestionStatus} = 'completed')`,
+    ),
+    check(
+      "asset_retrieval_projections_absent_check",
+      sql`${t.status} <> 'absent' OR (${t.desiredState} = 'absent' AND ${t.providerFileId} IS NULL AND ${t.providerVectorStoreFileId} IS NULL AND ${t.providerIngestionStatus} IS NULL)`,
+    ),
+    check(
+      "asset_retrieval_projections_desired_status_check",
+      sql`(${t.desiredState} = 'present' AND ${t.status} NOT IN ('removing', 'absent')) OR (${t.desiredState} = 'absent' AND ${t.status} NOT IN ('creating_file', 'attaching', 'indexing', 'ready'))`,
+    ),
+    check(
+      "asset_retrieval_projections_attempt_check",
+      sql`(${t.attemptCount} = 0) = (${t.lastAttemptAt} IS NULL)`,
+    ),
+    check(
+      "asset_retrieval_projections_claim_check",
+      sql`(${t.claimId} IS NULL) = (${t.claimedAt} IS NULL)`,
+    ),
+    check(
+      "asset_retrieval_projections_failure_check",
+      sql`(${t.status} = 'failed') = (${t.lastErrorCode} IS NOT NULL)`,
+    ),
+    check(
+      "asset_retrieval_projections_error_code_check",
+      sql`${t.lastErrorCode} IS NULL OR ${t.lastErrorCode} ~ '^[a-z][a-z0-9_]*$'`,
+    ),
+    index("idx_asset_retrieval_projections_reconcile").on(
+      t.environment,
+      t.vectorStoreId,
+      t.status,
+    ),
+    index("idx_asset_retrieval_projections_representation").on(
+      t.representationId,
+    ),
+  ],
+);
+
+/**
+ * A provider mutation is durable before the network call begins.
+ *
+ * The operation UUID is also embedded in an owned provider filename. A retry
+ * can therefore adopt a File created before a crash even when the response
+ * never reached Neon, rather than creating an untracked duplicate.
+ */
+export const assetRetrievalProjectionOperations = pgTable(
+  "asset_retrieval_projection_operations",
+  {
+    id: uuid("id")
+      .$type<RetrievalProjectionOperationId>()
+      .primaryKey()
+      .defaultRandom(),
+    projectionId: uuid("projection_id")
+      .$type<RetrievalProjectionId>()
+      .notNull(),
+    kind: text("kind").$type<RetrievalProjectionOperationKind>().notNull(),
+    status: text("status")
+      .$type<RetrievalProjectionOperationStatus>()
+      .notNull()
+      .default("pending"),
+    providerFileId: text("provider_file_id"),
+    providerVectorStoreFileId: text("provider_vector_store_file_id"),
+    /** Authored-safe classification only; provider messages never persist. */
+    lastErrorCode: text("last_error_code"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.projectionId],
+      foreignColumns: [assetRetrievalProjections.id],
+      name: "fk_asset_retrieval_projection_operations_projection_id",
+    }).onDelete("restrict"),
+    uniqueIndex("uq_asset_retrieval_projection_operations_pending")
+      .on(t.projectionId, t.kind)
+      .where(sql`${t.status} = 'pending'`),
+    check(
+      "asset_retrieval_projection_operations_kind_check",
+      sql`${t.kind} IN ('create_file', 'attach_file', 'detach_file', 'delete_file')`,
+    ),
+    check(
+      "asset_retrieval_projection_operations_status_check",
+      sql`${t.status} IN ('pending', 'succeeded', 'failed')`,
+    ),
+    check(
+      "asset_retrieval_projection_operations_success_check",
+      sql`${t.status} <> 'succeeded' OR ${t.providerFileId} IS NOT NULL`,
+    ),
+    check(
+      "asset_retrieval_projection_operations_attachment_check",
+      sql`${t.kind} <> 'attach_file' OR ${t.status} <> 'succeeded' OR ${t.providerVectorStoreFileId} IS NOT NULL`,
+    ),
+    check(
+      "asset_retrieval_projection_operations_failure_check",
+      sql`(${t.status} = 'failed') = (${t.lastErrorCode} IS NOT NULL)`,
+    ),
+    check(
+      "asset_retrieval_projection_operations_error_code_check",
+      sql`${t.lastErrorCode} IS NULL OR ${t.lastErrorCode} ~ '^[a-z][a-z0-9_]*$'`,
+    ),
+    index("idx_asset_retrieval_projection_operations_projection").on(
+      t.projectionId,
+      t.createdAt,
+    ),
+  ],
+);
+
+/**
+ * A short-lived, server-created reservation for one browser upload.
+ *
+ * The Vercel Blob presigned helper necessarily receives its pathname from the
+ * browser. This row is what keeps that transport detail from becoming
+ * authority: the server creates the pathname first, and the signing route only
+ * accepts the exact owner/path pair recorded here. The row stays deliberately
+ * small: it owns the storage handshake and quarantine expiry, and `asset_id`
+ * links it to the `assets` row that owns purpose, processing, checksums, and
+ * Library state.
+ */
+export const blobUploadIntents = pgTable(
+  "blob_upload_intents",
+  {
+    id: uuid("id").$type<BlobUploadIntentId>().primaryKey().defaultRandom(),
+    actorUserId: uuid("actor_user_id").notNull(),
+    /**
+     * The asset this upload gives bytes to, linked from birth so that
+     * completion hands processing a typed asset rather than a bare blob (plan
+     * MR-02). Nullable only because Phase 1 rows predate the asset domain;
+     * the prepare route links every new intent, and MR-02 owns enforcing it.
+     */
+    assetId: uuid("asset_id"),
+    pathname: text("pathname").$type<QuarantinePathname>().notNull(),
+    contentType: text("content_type").$type<StorageContentType>().notNull(),
+    maximumSizeInBytes: bigint("maximum_size_in_bytes", {
+      mode: "number",
+    }).notNull(),
+    /** The presigned grant ceiling until upload, then the quarantine ceiling. */
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    authorizedAt: timestamp("authorized_at", { withTimezone: true }),
+    uploadedAt: timestamp("uploaded_at", { withTimezone: true }),
+    blobSize: bigint("blob_size", { mode: "number" }),
+    etag: text("etag"),
+    /** A UUID claim prevents a stale cron invocation from finishing another's work. */
+    expirationClaimId: uuid(
+      "expiration_claim_id",
+    ).$type<UploadExpirationClaimId>(),
+    expirationClaimedAt: timestamp("expiration_claimed_at", {
+      withTimezone: true,
+    }),
+    expiredAt: timestamp("expired_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.actorUserId],
+      foreignColumns: [users.id],
+      name: "fk_blob_upload_intents_actor_user_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.assetId],
+      foreignColumns: [assets.id],
+      name: "fk_blob_upload_intents_asset_id",
+    }).onDelete("restrict"),
+    unique("uq_blob_upload_intents_pathname").on(t.pathname),
+    // One upload per asset in this phase: an asset's original arrives once,
+    // and a second intent for the same asset is a retry that should have
+    // reused the first.
+    unique("uq_blob_upload_intents_asset_id").on(t.assetId),
+    check(
+      "blob_upload_intents_pathname_check",
+      sql`${t.pathname} ~ '^quarantine/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/original\\.(jpg|png|webp|avif|gif|tiff|svg)$'`,
+    ),
+    check(
+      "blob_upload_intents_content_type_check",
+      sql`${t.contentType} IN ('image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/gif', 'image/tiff', 'image/svg+xml')`,
+    ),
+    check(
+      "blob_upload_intents_maximum_size_check",
+      sql`${t.maximumSizeInBytes} > 0`,
+    ),
+    check(
+      "blob_upload_intents_uploaded_blob_check",
+      sql`(${t.uploadedAt} IS NULL) = (${t.blobSize} IS NULL) AND (${t.uploadedAt} IS NULL) = (${t.etag} IS NULL)`,
+    ),
+    check(
+      "blob_upload_intents_blob_size_check",
+      sql`${t.blobSize} IS NULL OR (${t.blobSize} >= 0 AND ${t.blobSize} <= ${t.maximumSizeInBytes})`,
+    ),
+    check(
+      "blob_upload_intents_expiration_claim_check",
+      sql`(${t.expirationClaimId} IS NULL) = (${t.expirationClaimedAt} IS NULL)`,
+    ),
+    check(
+      "blob_upload_intents_expired_check",
+      sql`${t.expiredAt} IS NULL OR (${t.expirationClaimId} IS NULL AND ${t.expirationClaimedAt} IS NULL)`,
+    ),
+    index("idx_blob_upload_intents_expiry")
+      .on(t.expiresAt)
+      .where(sql`${t.expiredAt} IS NULL`),
+    index("idx_blob_upload_intents_actor").on(t.actorUserId),
+  ],
+);
+
+/**
+ * Append-only history: who did what to which thing, when, and the safe metadata
+ * that explains it (product brief §20).
+ *
+ * Three decisions are worth knowing before adding a column here.
+ *
+ * **The actor's scopes are not recorded.** Brief §20 says so outright, and §5
+ * explains the cost: authorization lives in Clerk, so this table can name the
+ * actor but not the authority they held at the time. Copying the session's
+ * scopes onto each row was considered and rejected — it would put an access
+ * scope in Postgres, which is precisely what invariant 6 exists to prevent, and
+ * a stored scope is one join away from becoming a stored permission.
+ *
+ * **The foreign key restricts rather than cascades.** `users` uses no cascade
+ * here on purpose: deleting a person must not delete the record of what they
+ * did. The consequence is deliberate and worth stating — once someone has audit
+ * history, their `users` row cannot be deleted until a retention process
+ * decides what happens to that history. Losing access is a Clerk operation and
+ * needs none of this.
+ *
+ * **It is append-only, and Postgres holds that line for the application path.**
+ * `audit_events_append_only_check` requires `updated_at = created_at`, and the
+ * ORM stamps `updated_at` from the clock on every UPDATE it issues — so an
+ * update lands on a rejected write instead of a rewritten fact. The one gap is
+ * an UPDATE inside the same transaction as the INSERT, where `now()` has not
+ * moved; that is not a path this application has, and closing it would take a
+ * trigger, which means a hand-written migration this repository does not allow.
+ */
+export const auditEvents = pgTable(
+  "audit_events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /**
+     * `user` or `system`. The vocabulary's source of truth is
+     * `app/schemas/audit.ts`; SQL cannot import it, so the CHECK below repeats
+     * the values and `audit.db.test.ts` asserts the two never drift.
+     */
+    actorKind: text("actor_kind").notNull(),
+    /** NULL exactly when `actor_kind` is `system` — see the CHECK below. */
+    actorUserId: uuid("actor_user_id"),
+    action: text("action").notNull(),
+    targetType: text("target_type").notNull(),
+    /** NULL when the action targets a kind of thing rather than one row. */
+    targetId: text("target_id"),
+    metadata: jsonb("metadata").$type<AuditMetadata>().notNull().default({}),
+    /**
+     * When it happened. There is no separate `occurred_at`: an audit row is
+     * written in the same transaction as the thing it describes, so a second
+     * timestamp would have nothing to represent except a way for the two to
+     * disagree.
+     */
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.actorUserId],
+      foreignColumns: [users.id],
+      name: "fk_audit_events_actor_user_id",
+    }).onDelete("restrict"),
+    check(
+      "audit_events_actor_kind_check",
+      sql`${t.actorKind} IN ('user', 'system')`,
+    ),
+    // A user event names a user; a system event names nobody. Spelling both
+    // rules as one equality means neither half can be satisfied alone: no
+    // anonymous "user" action, and no system action wearing someone's name.
+    check(
+      "audit_events_actor_check",
+      sql`(${t.actorKind} = 'user') = (${t.actorUserId} IS NOT NULL)`,
+    ),
+    // Mirrors the Zod format in app/schemas/audit.ts. A history is only
+    // searchable if one action has one spelling.
+    check(
+      "audit_events_action_check",
+      sql`${t.action} ~ '^[a-z0-9_]+(\\.[a-z0-9_]+)+$'`,
+    ),
+    check(
+      "audit_events_target_type_check",
+      sql`${t.targetType} ~ '^[a-z0-9_]+$'`,
+    ),
+    check(
+      "audit_events_target_id_check",
+      sql`${t.targetId} IS NULL OR btrim(${t.targetId}) <> ''`,
+    ),
+    check(
+      "audit_events_append_only_check",
+      sql`${t.updatedAt} = ${t.createdAt}`,
+    ),
+    // Newest first: the Home page's activity feed (brief §6.1) and the
+    // retention scan both read this way.
+    index("idx_audit_events_created_at").on(t.createdAt.desc()),
+    // "What happened to this asset" — the question an audit trail exists for.
+    index("idx_audit_events_target").on(t.targetType, t.targetId),
+    // "What did this person do", and the lookup Postgres itself performs to
+    // enforce the restricting foreign key above.
+    index("idx_audit_events_actor").on(t.actorUserId),
+  ],
+);
+
+/**
+ * The transactional outbox (invariant 9): a business write and the external
+ * effect it owes commit together, or neither does.
+ *
+ * The pattern's whole value is that nothing here is best-effort. A row is
+ * written inside the caller's transaction, so a rolled-back business write
+ * leaves no instruction behind; and a dispatcher claims rows with
+ * `SELECT … FOR UPDATE SKIP LOCKED`, so two of them running at once split the
+ * work rather than duplicating it. `app/lib/outbox/` owns both halves.
+ *
+ * There is deliberately no foreign key on this table. An outbox row is a unit
+ * of system work whose payload names what to act on by identifier; pointing it
+ * at a person would mean a person's deletion could block dispatch, and a
+ * restricting key on a table that is swept by retention is a lock waiting to
+ * happen. What is owed and who asked for it are different facts —
+ * `audit_events` holds the second.
+ */
+export const outboxEvents = pgTable(
+  "outbox_events",
+  {
+    id: uuid("id").$type<OutboxEventId>().primaryKey().defaultRandom(),
+    /**
+     * What makes an effect happen at most once. Built deterministically by
+     * `app/lib/outbox/idempotency.ts`, so a retried request recomputes the same
+     * key and collides with the row it already wrote.
+     */
+    idempotencyKey: text("idempotency_key")
+      .$type<OutboxIdempotencyKey>()
+      .notNull(),
+    eventType: text("event_type").$type<OutboxEventType>().notNull(),
+    payload: jsonb("payload").$type<OutboxPayload>().notNull().default({}),
+    /**
+     * `pending` | `dispatching` | `dispatched` | `failed`. The vocabulary's
+     * source of truth is `app/schemas/outbox.ts`; the CHECK below repeats the
+     * values and `outbox.db.test.ts` asserts the two never drift.
+     */
+    status: text("status").notNull().default("pending"),
+    /** Incremented when a row is claimed, so a crashed dispatch still counts. */
+    attempts: integer("attempts").notNull().default(0),
+    /** The earliest moment a dispatcher may claim this row. */
+    availableAt: timestamp("available_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    claimedAt: timestamp("claimed_at", { withTimezone: true }),
+    dispatchedAt: timestamp("dispatched_at", { withTimezone: true }),
+    /** Why the last attempt failed. Required once a row is terminally failed. */
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    // The constraint that makes "at most once" true no matter how many
+    // processes race the same request.
+    unique("uq_outbox_events_idempotency_key").on(t.idempotencyKey),
+    check(
+      "outbox_events_idempotency_key_check",
+      sql`btrim(${t.idempotencyKey}) <> ''`,
+    ),
+    check(
+      "outbox_events_status_check",
+      sql`${t.status} IN ('pending', 'dispatching', 'dispatched', 'failed')`,
+    ),
+    check(
+      "outbox_events_event_type_check",
+      sql`${t.eventType} ~ '^[a-z0-9_]+(\\.[a-z0-9_]+)+$'`,
+    ),
+    check("outbox_events_attempts_check", sql`${t.attempts} >= 0`),
+    // A dispatched row has a dispatch time and nothing else does, so "was this
+    // delivered" has one answer rather than two that can disagree.
+    check(
+      "outbox_events_dispatched_check",
+      sql`(${t.status} = 'dispatched') = (${t.dispatchedAt} IS NOT NULL)`,
+    ),
+    // A claimed row knows when it was claimed, which is what lets the
+    // reconciliation sweep tell a slow dispatcher from a dead one.
+    check(
+      "outbox_events_claimed_check",
+      sql`${t.status} <> 'dispatching' OR ${t.claimedAt} IS NOT NULL`,
+    ),
+    // A terminal failure has to say why. A row nobody will retry and nobody can
+    // explain is a silent loss, which is the exact failure this table exists to
+    // prevent.
+    check(
+      "outbox_events_failed_check",
+      sql`${t.status} <> 'failed' OR ${t.lastError} IS NOT NULL`,
+    ),
+    // The claim query's index, and partial so it stays the size of the backlog
+    // rather than the size of the history: dispatched rows leave it entirely.
+    index("idx_outbox_events_claimable")
+      .on(t.availableAt)
+      .where(sql`${t.status} = 'pending'`),
+    // The reconciliation sweep's index, partial for the same reason — in a
+    // healthy system this one is empty.
+    index("idx_outbox_events_claimed")
+      .on(t.claimedAt)
+      .where(sql`${t.status} = 'dispatching'`),
+  ],
+);
+
+/*
+ * ————————————————————————————————————————————————————————————————————————
+ * Phase 3: the generation and creative-memory domain (product brief §7,
+ * §11–§13, §15.6, §20; plan MR-02).
+ *
+ * Three groups, in dependency order. Governed configuration — products,
+ * audiences, funnels, brand and claim rules, prompt templates and versions,
+ * model routes and versions, generation policies, and the exact-copy cohort
+ * registry — is what a workflow resolves at run time; rows arrive only
+ * through MR-04's admin-scoped, audited application surface. The generation
+ * core — workflows, sources, attempts, outputs, files, provider operations —
+ * is the durable §11 pipeline: the request commits with its outbox event
+ * before external work starts (invariant 9), and every output is an
+ * immutable version with exact lineage (invariant 5). The novelty foundation
+ * — fingerprints, reservations, decisions, exact-copy hashes — is §15.6's
+ * creative memory, holding only versioned, non-reconstructable
+ * representations: no raw canonical content, and no hash key, ever.
+ *
+ * §20 names some of these differently (`generation_runs`, `usage_records`,
+ * `prompt_versions`) and names entities later phases own (`campaign_journeys`
+ * and `campaign_briefs` arrive with Phase 5's Full Journey; `approvals` and
+ * `exports` are Phase 4's governance section at the end of this file; the
+ * Library collections wait for the Library need that demonstrates them,
+ * because §25 does not list them and the brief wins). §20 licenses the
+ * refinement — "the final schema may refine names" — and the repository rule
+ * that the schema grows with the phase that reads each table covers the
+ * rest: the standalone campaign context lives on `generation_workflows`
+ * until a journey exists to share it, attempts are the run lineage, and
+ * `generation_provider_operations` is the usage ledger.
+ */
+
+/**
+ * A pgvector `vector` column with no declared dimension.
+ *
+ * Deliberate, twice over. The embedding model and its dimensions are
+ * unresolved, versioned configuration (product brief §27.12), so a fixed
+ * `vector(1536)` would turn a model-route change into a schema migration;
+ * and drizzle's built-in `vector()` requires a literal dimension, so this
+ * stays a custom type. Each row instead records its own dimensions beside
+ * the vector, and `generation_fingerprints_dimensions_check` makes Postgres
+ * hold the two equal — a fingerprint can never claim a space its vector does
+ * not occupy. Exact search only; no approximate index without measured need
+ * (decision D-9).
+ */
+const embeddingVector = customType<{
+  data: readonly number[];
+  driverData: string;
+}>({
+  dataType(): string {
+    return "vector";
+  },
+  toDriver(value: readonly number[]): string {
+    return `[${value.join(",")}]`;
+  },
+  fromDriver(value: string): readonly number[] {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed)) {
+      throw new Error("A pgvector value must read back as a number array.");
+    }
+    return parsed.map((entry: unknown): number => {
+      if (typeof entry !== "number") {
+        throw new Error("A pgvector value must contain only numbers.");
+      }
+      return entry;
+    });
+  },
+});
+
+/**
+ * One governed product (product brief §9, §20): the thing a generation is
+ * about. Editing is retire-and-replace — `generation_workflows` provenance
+ * points at the exact row that was resolved, so a live row never changes
+ * meaning under history.
+ */
+export const products = pgTable(
+  "products",
+  {
+    id: uuid("id").$type<ProductId>().primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    description: text("description"),
+    status: text("status")
+      .$type<GovernedRecordStatus>()
+      .notNull()
+      .default("active"),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_products_created_by_user_id",
+    }).onDelete("restrict"),
+    unique("uq_products_name").on(t.name),
+    check("products_name_check", sql`btrim(${t.name}) <> ''`),
+    check(
+      "products_description_check",
+      sql`${t.description} IS NULL OR btrim(${t.description}) <> ''`,
+    ),
+    check("products_status_check", sql`${t.status} IN ('active', 'retired')`),
+    check(
+      "products_retired_check",
+      sql`(${t.status} = 'retired') = (${t.retiredAt} IS NOT NULL)`,
+    ),
+    index("idx_products_created_by").on(t.createdByUserId),
+  ],
+);
+
+/**
+ * One governed audience or demographic, such as 40+ or 55+ (product brief
+ * §6.3, §20). Same lifecycle contract as `products`.
+ */
+export const audiences = pgTable(
+  "audiences",
+  {
+    id: uuid("id").$type<AudienceId>().primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    description: text("description"),
+    status: text("status")
+      .$type<GovernedRecordStatus>()
+      .notNull()
+      .default("active"),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_audiences_created_by_user_id",
+    }).onDelete("restrict"),
+    unique("uq_audiences_name").on(t.name),
+    check("audiences_name_check", sql`btrim(${t.name}) <> ''`),
+    check(
+      "audiences_description_check",
+      sql`${t.description} IS NULL OR btrim(${t.description}) <> ''`,
+    ),
+    check("audiences_status_check", sql`${t.status} IN ('active', 'retired')`),
+    check(
+      "audiences_retired_check",
+      sql`(${t.status} = 'retired') = (${t.retiredAt} IS NOT NULL)`,
+    ),
+    index("idx_audiences_created_by").on(t.createdByUserId),
+  ],
+);
+
+/**
+ * One governed funnel and its destination, such as Amazon or Shopify
+ * (product brief §6.3, §20). Same lifecycle contract as `products`.
+ */
+export const funnels = pgTable(
+  "funnels",
+  {
+    id: uuid("id").$type<FunnelId>().primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    /** Where the funnel sends people — display and prompt context, not a URL the system visits (§16). */
+    destination: text("destination").notNull(),
+    description: text("description"),
+    status: text("status")
+      .$type<GovernedRecordStatus>()
+      .notNull()
+      .default("active"),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_funnels_created_by_user_id",
+    }).onDelete("restrict"),
+    unique("uq_funnels_name").on(t.name),
+    check("funnels_name_check", sql`btrim(${t.name}) <> ''`),
+    check("funnels_destination_check", sql`btrim(${t.destination}) <> ''`),
+    check(
+      "funnels_description_check",
+      sql`${t.description} IS NULL OR btrim(${t.description}) <> ''`,
+    ),
+    check("funnels_status_check", sql`${t.status} IN ('active', 'retired')`),
+    check(
+      "funnels_retired_check",
+      sql`(${t.status} = 'retired') = (${t.retiredAt} IS NOT NULL)`,
+    ),
+    index("idx_funnels_created_by").on(t.createdByUserId),
+  ],
+);
+
+/**
+ * One governed brand rule (product brief §9, §20): voice, style, or visual
+ * guidance every generation must respect. Model-generated or retrieved
+ * content can never stand in for a row here (plan initiative invariants) —
+ * these rows are the authority the workflow resolves.
+ */
+export const brandRules = pgTable(
+  "brand_rules",
+  {
+    id: uuid("id").$type<BrandRuleId>().primaryKey().defaultRandom(),
+    title: text("title").notNull(),
+    ruleText: text("rule_text").notNull(),
+    status: text("status")
+      .$type<GovernedRecordStatus>()
+      .notNull()
+      .default("active"),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_brand_rules_created_by_user_id",
+    }).onDelete("restrict"),
+    check("brand_rules_title_check", sql`btrim(${t.title}) <> ''`),
+    check("brand_rules_rule_text_check", sql`btrim(${t.ruleText}) <> ''`),
+    check(
+      "brand_rules_status_check",
+      sql`${t.status} IN ('active', 'retired')`,
+    ),
+    check(
+      "brand_rules_retired_check",
+      sql`(${t.status} = 'retired') = (${t.retiredAt} IS NOT NULL)`,
+    ),
+    index("idx_brand_rules_created_by").on(t.createdByUserId),
+  ],
+);
+
+/**
+ * One governed claim rule (product brief §9, §20): language a deliverable
+ * must include or must never use, globally or for one product. The claims
+ * gate reads these rows — never model output — as its authority.
+ */
+export const claimRules = pgTable(
+  "claim_rules",
+  {
+    id: uuid("id").$type<ClaimRuleId>().primaryKey().defaultRandom(),
+    /** NULL means the rule governs every product. */
+    productId: uuid("product_id").$type<ProductId>(),
+    kind: text("kind").$type<ClaimRuleKind>().notNull(),
+    claimText: text("claim_text").notNull(),
+    status: text("status")
+      .$type<GovernedRecordStatus>()
+      .notNull()
+      .default("active"),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.productId],
+      foreignColumns: [products.id],
+      name: "fk_claim_rules_product_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_claim_rules_created_by_user_id",
+    }).onDelete("restrict"),
+    check(
+      "claim_rules_kind_check",
+      sql`${t.kind} IN ('required', 'prohibited')`,
+    ),
+    check("claim_rules_claim_text_check", sql`btrim(${t.claimText}) <> ''`),
+    check(
+      "claim_rules_status_check",
+      sql`${t.status} IN ('active', 'retired')`,
+    ),
+    check(
+      "claim_rules_retired_check",
+      sql`(${t.status} = 'retired') = (${t.retiredAt} IS NOT NULL)`,
+    ),
+    index("idx_claim_rules_product").on(t.productId),
+    index("idx_claim_rules_created_by").on(t.createdByUserId),
+  ],
+);
+
+/**
+ * One prompt template per deliverable purpose (product brief §9, §20). The
+ * template is the stable name; the text lives in `prompt_versions`, because
+ * §12 records "prompt template and prompt version" separately on every
+ * generation. The partial unique index makes the one-active-template reading
+ * unambiguous even for writers outside the governed configuration route.
+ */
+export const promptTemplates = pgTable(
+  "prompt_templates",
+  {
+    id: uuid("id").$type<PromptTemplateId>().primaryKey().defaultRandom(),
+    deliverableKind: text("deliverable_kind")
+      .$type<GenerationDeliverableKind>()
+      .notNull(),
+    name: text("name").notNull(),
+    status: text("status")
+      .$type<GovernedRecordStatus>()
+      .notNull()
+      .default("active"),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_prompt_templates_created_by_user_id",
+    }).onDelete("restrict"),
+    unique("uq_prompt_templates_kind_name").on(t.deliverableKind, t.name),
+    uniqueIndex("uq_prompt_templates_active_deliverable")
+      .on(t.deliverableKind)
+      .where(sql`${t.status} = 'active'`),
+    check(
+      "prompt_templates_deliverable_kind_check",
+      sql`${t.deliverableKind} IN ('advertorial', 'creator_brief', 'tof_ad', 'bof_ad')`,
+    ),
+    check("prompt_templates_name_check", sql`btrim(${t.name}) <> ''`),
+    check(
+      "prompt_templates_status_check",
+      sql`${t.status} IN ('active', 'retired')`,
+    ),
+    check(
+      "prompt_templates_retired_check",
+      sql`(${t.status} = 'retired') = (${t.retiredAt} IS NOT NULL)`,
+    ),
+    index("idx_prompt_templates_created_by").on(t.createdByUserId),
+  ],
+);
+
+/**
+ * One immutable prompt text under a template (product brief §9, §12, §20).
+ * Content never changes after creation — provenance on
+ * `generation_outputs.prompt_version_id` must keep meaning the exact words
+ * the model saw — so improvement is a new row, staged as `draft` and swapped
+ * to `active` in one explicit admin action. The partial unique index holds
+ * "at most one active version per template" in Postgres.
+ */
+export const promptVersions = pgTable(
+  "prompt_versions",
+  {
+    id: uuid("id").$type<PromptVersionId>().primaryKey().defaultRandom(),
+    promptTemplateId: uuid("prompt_template_id")
+      .$type<PromptTemplateId>()
+      .notNull(),
+    versionLabel: text("version_label").$type<ConfigVersionLabel>().notNull(),
+    content: text("content").notNull(),
+    status: text("status")
+      .$type<GovernedVersionStatus>()
+      .notNull()
+      .default("draft"),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.promptTemplateId],
+      foreignColumns: [promptTemplates.id],
+      name: "fk_prompt_versions_prompt_template_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_prompt_versions_created_by_user_id",
+    }).onDelete("restrict"),
+    unique("uq_prompt_versions_identity").on(
+      t.promptTemplateId,
+      t.versionLabel,
+    ),
+    uniqueIndex("uq_prompt_versions_active")
+      .on(t.promptTemplateId)
+      .where(sql`${t.status} = 'active'`),
+    check(
+      "prompt_versions_version_label_check",
+      sql`${t.versionLabel} ~ '^[a-z0-9][a-z0-9._-]*$'`,
+    ),
+    check("prompt_versions_content_check", sql`btrim(${t.content}) <> ''`),
+    check(
+      "prompt_versions_status_check",
+      sql`${t.status} IN ('draft', 'active', 'retired')`,
+    ),
+    check(
+      "prompt_versions_retired_check",
+      sql`(${t.status} = 'retired') = (${t.retiredAt} IS NOT NULL)`,
+    ),
+    index("idx_prompt_versions_template").on(t.promptTemplateId),
+    index("idx_prompt_versions_created_by").on(t.createdByUserId),
+  ],
+);
+
+/**
+ * One model-routing lane (product brief §15.3): extraction, strategy,
+ * escalation, image, embedding, judge. The lane is the stable key; which
+ * model serves it — and with what parameters — is the versioned row
+ * underneath, because §27.1 keeps the routing policy an explicit
+ * configuration decision, never a hard-coded model (invariant 15).
+ */
+export const modelRoutes = pgTable(
+  "model_routes",
+  {
+    id: uuid("id").$type<ModelRouteId>().primaryKey().defaultRandom(),
+    routeKey: text("route_key").$type<ModelRouteKey>().notNull(),
+    description: text("description"),
+    status: text("status")
+      .$type<GovernedRecordStatus>()
+      .notNull()
+      .default("active"),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_model_routes_created_by_user_id",
+    }).onDelete("restrict"),
+    unique("uq_model_routes_route_key").on(t.routeKey),
+    check(
+      "model_routes_route_key_check",
+      sql`${t.routeKey} ~ '^[a-z][a-z0-9_]*$'`,
+    ),
+    check(
+      "model_routes_description_check",
+      sql`${t.description} IS NULL OR btrim(${t.description}) <> ''`,
+    ),
+    check(
+      "model_routes_status_check",
+      sql`${t.status} IN ('active', 'retired')`,
+    ),
+    check(
+      "model_routes_retired_check",
+      sql`(${t.status} = 'retired') = (${t.retiredAt} IS NOT NULL)`,
+    ),
+    index("idx_model_routes_created_by").on(t.createdByUserId),
+  ],
+);
+
+/**
+ * One versioned model configuration for a route (product brief §15.3, §12).
+ * The model name and parameters a generation records are this row's identity;
+ * changing behavior is a new draft row and one explicit activation swap, so
+ * evaluation results and provenance stay attributable to exactly what ran.
+ */
+export const modelRouteVersions = pgTable(
+  "model_route_versions",
+  {
+    id: uuid("id").$type<ModelRouteVersionId>().primaryKey().defaultRandom(),
+    modelRouteId: uuid("model_route_id").$type<ModelRouteId>().notNull(),
+    versionLabel: text("version_label").$type<ConfigVersionLabel>().notNull(),
+    /** The deployment-configured provider model this version pins. */
+    model: text("model").notNull(),
+    parameters: jsonb("parameters")
+      .$type<ModelRouteParameters>()
+      .notNull()
+      .default({}),
+    status: text("status")
+      .$type<GovernedVersionStatus>()
+      .notNull()
+      .default("draft"),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.modelRouteId],
+      foreignColumns: [modelRoutes.id],
+      name: "fk_model_route_versions_model_route_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_model_route_versions_created_by_user_id",
+    }).onDelete("restrict"),
+    unique("uq_model_route_versions_identity").on(
+      t.modelRouteId,
+      t.versionLabel,
+    ),
+    uniqueIndex("uq_model_route_versions_active")
+      .on(t.modelRouteId)
+      .where(sql`${t.status} = 'active'`),
+    check(
+      "model_route_versions_version_label_check",
+      sql`${t.versionLabel} ~ '^[a-z0-9][a-z0-9._-]*$'`,
+    ),
+    check("model_route_versions_model_check", sql`btrim(${t.model}) <> ''`),
+    check(
+      "model_route_versions_status_check",
+      sql`${t.status} IN ('draft', 'active', 'retired')`,
+    ),
+    check(
+      "model_route_versions_retired_check",
+      sql`(${t.status} = 'retired') = (${t.retiredAt} IS NOT NULL)`,
+    ),
+    index("idx_model_route_versions_route").on(t.modelRouteId),
+    index("idx_model_route_versions_created_by").on(t.createdByUserId),
+  ],
+);
+
+/**
+ * One versioned generation policy (product brief §27.2, §27.9, §27.12; plan
+ * decision D-P3-5): attempt budget, novelty thresholds and embedding space,
+ * quality floor, retention windows, and per-user budgets, as one validated
+ * document. Every fingerprint, novelty decision, and exact-copy hash names
+ * the policy row it was produced under, so "which numbers decided this" is
+ * an identifier rather than an archaeology project. At most one policy is
+ * active; activating a different one is an explicit, audited admin swap.
+ */
+export const generationPolicies = pgTable(
+  "generation_policies",
+  {
+    id: uuid("id").$type<GenerationPolicyId>().primaryKey().defaultRandom(),
+    versionLabel: text("version_label").$type<ConfigVersionLabel>().notNull(),
+    config: jsonb("config").$type<GenerationPolicyConfig>().notNull(),
+    status: text("status")
+      .$type<GovernedVersionStatus>()
+      .notNull()
+      .default("draft"),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_generation_policies_created_by_user_id",
+    }).onDelete("restrict"),
+    unique("uq_generation_policies_version_label").on(t.versionLabel),
+    uniqueIndex("uq_generation_policies_active")
+      .on(t.status)
+      .where(sql`${t.status} = 'active'`),
+    check(
+      "generation_policies_version_label_check",
+      sql`${t.versionLabel} ~ '^[a-z0-9][a-z0-9._-]*$'`,
+    ),
+    check(
+      "generation_policies_status_check",
+      sql`${t.status} IN ('draft', 'active', 'retired')`,
+    ),
+    check(
+      "generation_policies_retired_check",
+      sql`(${t.status} = 'retired') = (${t.retiredAt} IS NOT NULL)`,
+    ),
+    index("idx_generation_policies_created_by").on(t.createdByUserId),
+  ],
+);
+
+/**
+ * The exact-copy comparison cohort registry (product brief §13, §20): the
+ * versioned canonicalizer, hash algorithm, and key identity that together
+ * make a stored hash executable. The key itself lives in the application's
+ * secret boundary and never here — this row names which key, not what it is.
+ *
+ * Exactly one cohort is `current` (the partial unique index); rotation
+ * supersedes it while every older cohort with unexpired protected hashes
+ * stays executable, and retirement — recorded, audited — is legal only after
+ * its last dependent hash expires. The cross-table half of that rule (no
+ * unexpired hash may depend on a retired cohort) needs a read, so the writer
+ * and the database suite hold it.
+ */
+export const exactCopyCohorts = pgTable(
+  "exact_copy_cohorts",
+  {
+    id: uuid("id").$type<ExactCopyCohortId>().primaryKey().defaultRandom(),
+    canonicalizerVersion: text("canonicalizer_version")
+      .$type<ConfigVersionLabel>()
+      .notNull(),
+    hashAlgorithmVersion: text("hash_algorithm_version")
+      .$type<ConfigVersionLabel>()
+      .notNull(),
+    keyVersion: text("key_version").$type<ConfigVersionLabel>().notNull(),
+    status: text("status")
+      .$type<ExactCopyCohortStatus>()
+      .notNull()
+      .default("current"),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_exact_copy_cohorts_created_by_user_id",
+    }).onDelete("restrict"),
+    unique("uq_exact_copy_cohorts_identity").on(
+      t.canonicalizerVersion,
+      t.hashAlgorithmVersion,
+      t.keyVersion,
+    ),
+    uniqueIndex("uq_exact_copy_cohorts_current")
+      .on(t.status)
+      .where(sql`${t.status} = 'current'`),
+    check(
+      "exact_copy_cohorts_versions_check",
+      sql`${t.canonicalizerVersion} ~ '^[a-z0-9][a-z0-9._-]*$' AND ${t.hashAlgorithmVersion} ~ '^[a-z0-9][a-z0-9._-]*$' AND ${t.keyVersion} ~ '^[a-z0-9][a-z0-9._-]*$'`,
+    ),
+    check(
+      "exact_copy_cohorts_status_check",
+      sql`${t.status} IN ('current', 'superseded', 'retired')`,
+    ),
+    check(
+      "exact_copy_cohorts_retired_check",
+      sql`(${t.status} = 'retired') = (${t.retiredAt} IS NOT NULL)`,
+    ),
+    index("idx_exact_copy_cohorts_created_by").on(t.createdByUserId),
+  ],
+);
+
+/**
+ * One generation request and its durable logical workflow (product brief §11,
+ * §20's `generation_workflows`): the row a protected action commits — with
+ * its launch outbox event, in one transaction — before any external work
+ * starts (invariant 9).
+ *
+ * The status and execution-binding columns persist MR-01's closed logical-
+ * launch state space (`app/schemas/workflow.ts`, plan DISC-P3-5), and
+ * `generation_workflows_launch_state_check` admits exactly its 13 legal
+ * states: queued work is unassigned or acknowledged, running and completed
+ * work always have one physical owner, and launch failure or cancellation
+ * preserves whichever binding existed when it won the row compare-and-swap.
+ * Writers CAS on the state they read
+ * (`decideWorkflowLaunchTransition` in `app/lib/workflows/`); Postgres's job
+ * is making every illegal cross-product a rejected write.
+ *
+ * No session token, scope snapshot, or Clerk claim is stored here (plan
+ * decision D-P3-10): a background continuation reauthorizes against the
+ * original live Clerk session, and this row names only the initiating user
+ * as lineage.
+ */
+export const generationWorkflows = pgTable(
+  "generation_workflows",
+  {
+    id: uuid("id").$type<GenerationWorkflowId>().primaryKey().defaultRandom(),
+    createdByUserId: uuid("created_by_user_id").notNull(),
+    deliverableKind: text("deliverable_kind")
+      .$type<GenerationDeliverableKind>()
+      .notNull(),
+    productId: uuid("product_id").$type<ProductId>().notNull(),
+    audienceId: uuid("audience_id").$type<AudienceId>().notNull(),
+    funnelId: uuid("funnel_id").$type<FunnelId>().notNull(),
+    /**
+     * The deliverable-specific structured campaign context (§6.3, §7),
+     * validated by the shared Zod union. Its embedded kind is held equal to
+     * `deliverable_kind` by the CHECK below.
+     */
+    briefContext: jsonb("brief_context")
+      .$type<GenerationBriefContext>()
+      .notNull(),
+    /**
+     * §7.3's creator-brief deadline, mirrored out of the context so it is
+     * workflow metadata a reminder sweep can read — never only prompt prose.
+     */
+    creatorBriefDeadlineAt: timestamp("creator_brief_deadline_at", {
+      withTimezone: true,
+    }),
+    /**
+     * Conversational iteration (Phase 4, §12; plan lead L-1): the output this
+     * run refines and the feedback that asked for it, both persisted at
+     * request commit so the child's lineage exists before any provider call.
+     * Present together or absent together, and the composite key below holds
+     * the parent to this workflow's own deliverable kind. The structured
+     * campaign context above is preserved unchanged by an iteration (§12),
+     * which is why this intent is two columns and not a field inside it.
+     */
+    parentOutputId: uuid("parent_output_id").$type<GenerationOutputId>(),
+    iterationFeedback: text("iteration_feedback"),
+    /**
+     * The outbox event that is this workflow's logical launch identity
+     * (DISC-P3-5). Deliberately not a foreign key, for the same reason
+     * `outbox_events` itself carries none: retention sweeps outbox history,
+     * and a restricting key here would make dispatched rows undeletable.
+     */
+    launchOutboxEventId: uuid("launch_outbox_event_id")
+      .$type<OutboxEventId>()
+      .notNull(),
+    status: text("status")
+      .$type<WorkflowBusinessStatus>()
+      .notNull()
+      .default("queued"),
+    executionBindingKind: text("execution_binding_kind")
+      .$type<WorkflowExecutionBindingKind>()
+      .notNull()
+      .default("unassigned"),
+    /** The physical Workflow SDK run, present exactly once acknowledged or owned. */
+    sdkRunId: text("sdk_run_id"),
+    cancelRequestedAt: timestamp("cancel_requested_at", {
+      withTimezone: true,
+    }),
+    cancelRequestedByUserId: uuid("cancel_requested_by_user_id"),
+    /** An authored-safe classification key, never a provider message. */
+    failureCode: text("failure_code"),
+    /** When the workflow reached completed, failed, or cancelled. */
+    terminalAt: timestamp("terminal_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  // The explicit return type breaks a type-inference cycle: this callback
+  // names `generationOutputs`, whose own callback names this table (Phase
+  // 4's parent-output keys run in both directions). Without the annotation
+  // TypeScript has to check both bodies to type either declaration, gives
+  // up, and every row type downstream degrades to an index signature.
+  (t): PgTableExtraConfigValue[] => [
+    foreignKey({
+      columns: [t.createdByUserId],
+      foreignColumns: [users.id],
+      name: "fk_generation_workflows_created_by_user_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.productId],
+      foreignColumns: [products.id],
+      name: "fk_generation_workflows_product_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.audienceId],
+      foreignColumns: [audiences.id],
+      name: "fk_generation_workflows_audience_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.funnelId],
+      foreignColumns: [funnels.id],
+      name: "fk_generation_workflows_funnel_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.cancelRequestedByUserId],
+      foreignColumns: [users.id],
+      name: "fk_generation_workflows_cancel_requested_by_user_id",
+    }).onDelete("restrict"),
+    // One outbox event launches at most one logical workflow, no matter how
+    // many dispatchers race it.
+    unique("uq_generation_workflows_launch_event").on(t.launchOutboxEventId),
+    // An iteration keeps its deliverable kind: the parent output's kind is
+    // this workflow's kind, proven through the output's composite identity
+    // rather than trusted from the request. Checked only when a parent is
+    // named, since the kind column is never null.
+    foreignKey({
+      columns: [t.parentOutputId, t.deliverableKind],
+      foreignColumns: [generationOutputs.id, generationOutputs.deliverableKind],
+      name: "fk_generation_workflows_parent_output_kind",
+    }).onDelete("restrict"),
+    // The composite target a child output points at, so an output's parent
+    // can only ever be its own workflow's declared parent.
+    unique("uq_generation_workflows_id_parent_output").on(
+      t.id,
+      t.parentOutputId,
+    ),
+    // Iteration intent travels as a pair: a parent with no feedback is a
+    // retry wearing the wrong name, and feedback with no parent has nothing
+    // to refine.
+    check(
+      "generation_workflows_iteration_check",
+      sql`(${t.parentOutputId} IS NULL) = (${t.iterationFeedback} IS NULL)`,
+    ),
+    check(
+      "generation_workflows_iteration_feedback_check",
+      sql`${t.iterationFeedback} IS NULL OR btrim(${t.iterationFeedback}) <> ''`,
+    ),
+    index("idx_generation_workflows_parent_output").on(t.parentOutputId),
+    check(
+      "generation_workflows_deliverable_kind_check",
+      sql`${t.deliverableKind} IN ('advertorial', 'creator_brief', 'tof_ad', 'bof_ad')`,
+    ),
+    // The context document and the column agree on what this workflow makes.
+    check(
+      "generation_workflows_brief_kind_check",
+      sql`${t.briefContext}->>'deliverableKind' = ${t.deliverableKind}`,
+    ),
+    // §7.3: a creator brief always has a structured deadline; nothing else
+    // may carry one.
+    check(
+      "generation_workflows_deadline_check",
+      sql`(${t.deliverableKind} = 'creator_brief') = (${t.creatorBriefDeadlineAt} IS NOT NULL)`,
+    ),
+    check(
+      "generation_workflows_status_check",
+      sql`${t.status} IN ('queued', 'running', 'cancel-requested', 'completed', 'failed', 'cancelled')`,
+    ),
+    check(
+      "generation_workflows_execution_binding_check",
+      sql`${t.executionBindingKind} IN ('unassigned', 'acknowledged', 'owned')`,
+    ),
+    // A binding either names its physical run or is unassigned — and the
+    // name, when present, is a trimmed non-empty ID.
+    check(
+      "generation_workflows_sdk_run_id_check",
+      sql`((${t.executionBindingKind} = 'unassigned') = (${t.sdkRunId} IS NULL)) AND (${t.sdkRunId} IS NULL OR (${t.sdkRunId} <> '' AND ${t.sdkRunId} = btrim(${t.sdkRunId})))`,
+    ),
+    // The closed launch state space, all 13 legal states and nothing else:
+    // queued work has no owner yet, running/completed work has exactly one,
+    // and launch failure or cancellation keeps the binding it interrupted.
+    check(
+      "generation_workflows_launch_state_check",
+      sql`(${t.status} = 'queued' AND ${t.executionBindingKind} IN ('unassigned', 'acknowledged')) OR (${t.status} IN ('running', 'completed') AND ${t.executionBindingKind} = 'owned') OR ${t.status} IN ('cancel-requested', 'failed', 'cancelled')`,
+    ),
+    // Cancellation facts exist exactly on cancellation states — a completed
+    // row never half-remembers a cancellation it outran.
+    check(
+      "generation_workflows_cancel_state_check",
+      sql`(${t.cancelRequestedAt} IS NOT NULL) = (${t.status} IN ('cancel-requested', 'cancelled'))`,
+    ),
+    check(
+      "generation_workflows_cancel_actor_check",
+      sql`${t.cancelRequestedByUserId} IS NULL OR ${t.cancelRequestedAt} IS NOT NULL`,
+    ),
+    // A failure has to say why, and only a failure may say why — the same
+    // "no silent loss" rule the outbox applies.
+    check(
+      "generation_workflows_failure_check",
+      sql`(${t.status} = 'failed') = (${t.failureCode} IS NOT NULL)`,
+    ),
+    check(
+      "generation_workflows_failure_code_check",
+      sql`${t.failureCode} IS NULL OR ${t.failureCode} ~ '^[a-z][a-z0-9_]*$'`,
+    ),
+    check(
+      "generation_workflows_terminal_check",
+      sql`(${t.status} IN ('completed', 'failed', 'cancelled')) = (${t.terminalAt} IS NOT NULL)`,
+    ),
+    index("idx_generation_workflows_created_by").on(t.createdByUserId),
+    index("idx_generation_workflows_product").on(t.productId),
+    index("idx_generation_workflows_audience").on(t.audienceId),
+    index("idx_generation_workflows_funnel").on(t.funnelId),
+    index("idx_generation_workflows_cancel_requested_by").on(
+      t.cancelRequestedByUserId,
+    ),
+    // The Workflow Center's live view and the launch recovery sweep both read
+    // "what is still moving"; partial, so it stays the size of the in-flight
+    // set rather than the history.
+    index("idx_generation_workflows_active")
+      .on(t.createdAt)
+      .where(sql`${t.status} IN ('queued', 'running', 'cancel-requested')`),
+  ],
+);
+
+/**
+ * One source a generation request was committed with (product brief §21,
+ * §20's `generation_sources`): an exact Library reference, a temporary
+ * workflow upload, or bounded pasted text. Asset-backed rows pin the exact
+ * bytes by checksum — "exact asset versions, not only logical assets" — and
+ * every row is reauthorized against current database truth immediately
+ * before generation reads it (invariant 4; plan initiative invariants).
+ */
+export const generationSources = pgTable(
+  "generation_sources",
+  {
+    id: uuid("id").$type<GenerationSourceId>().primaryKey().defaultRandom(),
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    kind: text("kind").$type<GenerationSourceKind>().notNull(),
+    purpose: text("purpose").$type<GenerationSourcePurpose>().notNull(),
+    /** How a Library reference was found (D-P3-4); everything else is `exact`. */
+    selectionMethod: text("selection_method")
+      .$type<GenerationSourceSelectionMethod>()
+      .notNull()
+      .default("exact"),
+    assetId: uuid("asset_id"),
+    /** The checksum of the exact bytes selected, copied from the ready asset at commit. */
+    assetChecksumSha256: text("asset_checksum_sha256").$type<Sha256Checksum>(),
+    /** Untrusted reference text with an explicit Zod ceiling — request data, never authority. */
+    pastedText: text("pasted_text"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.generationWorkflowId],
+      foreignColumns: [generationWorkflows.id],
+      name: "fk_generation_sources_generation_workflow_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.assetId],
+      foreignColumns: [assets.id],
+      name: "fk_generation_sources_asset_id",
+    }).onDelete("restrict"),
+    // The same asset serves one purpose once per request; pasted text has no
+    // identity to deduplicate on.
+    uniqueIndex("uq_generation_sources_asset_purpose")
+      .on(t.generationWorkflowId, t.assetId, t.purpose)
+      .where(sql`${t.assetId} IS NOT NULL`),
+    check(
+      "generation_sources_kind_check",
+      sql`${t.kind} IN ('library_reference', 'workflow_input', 'pasted_text')`,
+    ),
+    check(
+      "generation_sources_purpose_check",
+      sql`${t.purpose} IN ('benchmark_reference', 'product_visual', 'brand_asset', 'supporting_material')`,
+    ),
+    check(
+      "generation_sources_selection_method_check",
+      sql`${t.selectionMethod} IN ('exact', 'semantic_search')`,
+    ),
+    // An asset-backed source names its asset and its exact bytes; pasted text
+    // names neither.
+    check(
+      "generation_sources_asset_check",
+      sql`(${t.kind} IN ('library_reference', 'workflow_input')) = (${t.assetId} IS NOT NULL)`,
+    ),
+    check(
+      "generation_sources_checksum_pair_check",
+      sql`(${t.assetId} IS NULL) = (${t.assetChecksumSha256} IS NULL)`,
+    ),
+    check(
+      "generation_sources_checksum_check",
+      sql`${t.assetChecksumSha256} IS NULL OR ${t.assetChecksumSha256} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      "generation_sources_pasted_text_check",
+      sql`((${t.kind} = 'pasted_text') = (${t.pastedText} IS NOT NULL)) AND (${t.pastedText} IS NULL OR btrim(${t.pastedText}) <> '')`,
+    ),
+    // Only the governed Library is semantically discoverable: an upload or a
+    // paste was handed over, not found.
+    check(
+      "generation_sources_semantic_library_check",
+      sql`${t.selectionMethod} = 'exact' OR ${t.kind} = 'library_reference'`,
+    ),
+    index("idx_generation_sources_workflow").on(t.generationWorkflowId),
+    index("idx_generation_sources_asset").on(t.assetId),
+  ],
+);
+
+/**
+ * One bounded candidate attempt inside a workflow (product brief §11 steps
+ * 7–9; §20's `generation_runs`). Attempts are the parent/attempt lineage the
+ * plan requires: a retry is a new attempt that receives the earlier ones as
+ * avoidance context, and a rejected attempt is deliberately preserved — it
+ * is that context, not debris.
+ */
+export const generationAttempts = pgTable(
+  "generation_attempts",
+  {
+    id: uuid("id").$type<GenerationAttemptId>().primaryKey().defaultRandom(),
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    attemptNumber: integer("attempt_number").notNull(),
+    /** The earlier attempt this one was asked to avoid repeating, when any. */
+    parentAttemptId: uuid("parent_attempt_id").$type<GenerationAttemptId>(),
+    status: text("status")
+      .$type<GenerationAttemptStatus>()
+      .notNull()
+      .default("proposed"),
+    /** The proposed creative direction, preserved verbatim as avoidance context (§12). */
+    candidateDirection: jsonb("candidate_direction")
+      .$type<GenerationCandidateDirection>()
+      .notNull(),
+    /** The quality/brand/claims judgment; novelty has its own decision row. */
+    evaluation: jsonb("evaluation").$type<GenerationEvaluation>(),
+    /** An authored-safe classification key, never a provider message. */
+    errorCode: text("error_code"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.generationWorkflowId],
+      foreignColumns: [generationWorkflows.id],
+      name: "fk_generation_attempts_generation_workflow_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.parentAttemptId],
+      foreignColumns: [t.id],
+      name: "fk_generation_attempts_parent_attempt_id",
+    }).onDelete("restrict"),
+    // Attempt numbers are the workflow's own ordinal history, so a replayed
+    // step that recomputes the same number collides with the attempt it
+    // already created instead of minting a sibling.
+    unique("uq_generation_attempts_number").on(
+      t.generationWorkflowId,
+      t.attemptNumber,
+    ),
+    // Composite children use this identity to prove an attempt belongs to
+    // the workflow they record instead of trusting two independent keys.
+    unique("uq_generation_attempts_id_workflow").on(
+      t.id,
+      t.generationWorkflowId,
+    ),
+    check("generation_attempts_number_check", sql`${t.attemptNumber} > 0`),
+    check(
+      "generation_attempts_status_check",
+      sql`${t.status} IN ('proposed', 'reserved', 'generating', 'evaluating', 'accepted', 'rejected', 'failed')`,
+    ),
+    check(
+      "generation_attempts_not_self_parent_check",
+      sql`${t.parentAttemptId} IS NULL OR ${t.parentAttemptId} <> ${t.id}`,
+    ),
+    // Nothing is accepted without having been judged.
+    check(
+      "generation_attempts_accepted_evaluation_check",
+      sql`${t.status} <> 'accepted' OR ${t.evaluation} IS NOT NULL`,
+    ),
+    check(
+      "generation_attempts_failure_check",
+      sql`(${t.status} = 'failed') = (${t.errorCode} IS NOT NULL)`,
+    ),
+    check(
+      "generation_attempts_error_code_check",
+      sql`${t.errorCode} IS NULL OR ${t.errorCode} ~ '^[a-z][a-z0-9_]*$'`,
+    ),
+    index("idx_generation_attempts_workflow").on(t.generationWorkflowId),
+    index("idx_generation_attempts_parent").on(t.parentAttemptId),
+  ],
+);
+
+/**
+ * One versioned semantic fingerprint (product brief §15.6, §13, §20): the
+ * minimum comparison representation of a candidate direction or produced
+ * output, in exactly one versioned embedding space. Rows are immutable facts
+ * with a recorded expiration; Phase 4's sweep deletes them, and deleting the
+ * output bytes never silently deletes a still-authorized fingerprint — nor
+ * does the fingerprint make the deleted output recoverable.
+ *
+ * Deliberately absent, so their absence is a decision: the human outcome and
+ * cooldown state §20 lists arrive with Phase 4, whose feedback loop writes
+ * them. Phase 3's ceiling is active-cycle avoidance (plan scope exclusions).
+ */
+export const generationFingerprints = pgTable(
+  "generation_fingerprints",
+  {
+    id: uuid("id")
+      .$type<GenerationFingerprintId>()
+      .primaryKey()
+      .defaultRandom(),
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    generationAttemptId: uuid("generation_attempt_id")
+      .$type<GenerationAttemptId>()
+      .notNull(),
+    subject: text("subject").$type<FingerprintSubject>().notNull(),
+    embedding: embeddingVector("embedding").notNull(),
+    embeddingModel: text("embedding_model").notNull(),
+    embeddingDimensions: integer("embedding_dimensions").notNull(),
+    distanceFunction: text("distance_function")
+      .$type<EmbeddingDistanceFunction>()
+      .notNull(),
+    fingerprintSchemaVersion: text("fingerprint_schema_version")
+      .$type<ConfigVersionLabel>()
+      .notNull(),
+    generationPolicyId: uuid("generation_policy_id")
+      .$type<GenerationPolicyId>()
+      .notNull(),
+    /** Semantic-fingerprint retention (§13) — recorded on the row it governs. */
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.generationWorkflowId],
+      foreignColumns: [generationWorkflows.id],
+      name: "fk_generation_fingerprints_generation_workflow_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationAttemptId],
+      foreignColumns: [generationAttempts.id],
+      name: "fk_generation_fingerprints_generation_attempt_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationPolicyId],
+      foreignColumns: [generationPolicies.id],
+      name: "fk_generation_fingerprints_generation_policy_id",
+    }).onDelete("restrict"),
+    // One measurement per attempt, subject, and space: a replayed step
+    // recomputes the same identity and collides with the row it wrote.
+    unique("uq_generation_fingerprints_identity").on(
+      t.generationAttemptId,
+      t.subject,
+      t.embeddingModel,
+      t.embeddingDimensions,
+      t.distanceFunction,
+      t.fingerprintSchemaVersion,
+    ),
+    // The composite target a concept cooldown points at, so a cooldown can
+    // name only the fingerprint that measured its own attempt, with the
+    // expiry that fingerprint will actually be retained to (§13).
+    unique("uq_generation_fingerprints_id_attempt_expiry").on(
+      t.id,
+      t.generationAttemptId,
+      t.expiresAt,
+    ),
+    check(
+      "generation_fingerprints_subject_check",
+      sql`${t.subject} IN ('candidate_direction', 'output')`,
+    ),
+    check(
+      "generation_fingerprints_model_check",
+      sql`btrim(${t.embeddingModel}) <> ''`,
+    ),
+    check(
+      "generation_fingerprints_dimensions_range_check",
+      sql`${t.embeddingDimensions} > 0 AND ${t.embeddingDimensions} <= 16000`,
+    ),
+    // The vector occupies exactly the space the row claims — incompatible
+    // spaces cannot be compared, so a row must not be able to lie about its
+    // own (§15.6).
+    check(
+      "generation_fingerprints_dimensions_check",
+      sql`vector_dims(${t.embedding}) = ${t.embeddingDimensions}`,
+    ),
+    check(
+      "generation_fingerprints_distance_function_check",
+      sql`${t.distanceFunction} IN ('cosine', 'l2', 'inner_product')`,
+    ),
+    check(
+      "generation_fingerprints_schema_version_check",
+      sql`${t.fingerprintSchemaVersion} ~ '^[a-z0-9][a-z0-9._-]*$'`,
+    ),
+    // The ORM refreshes updated_at on every UPDATE, so this rejects mutation
+    // through the application path just as the append-only audit table does.
+    check(
+      "generation_fingerprints_immutable_check",
+      sql`${t.updatedAt} = ${t.createdAt}`,
+    ),
+    index("idx_generation_fingerprints_workflow").on(
+      t.generationWorkflowId,
+      t.subject,
+    ),
+    // The space-scoped exact search MR-03 runs, and the expiry sweep's view.
+    index("idx_generation_fingerprints_space").on(
+      t.embeddingModel,
+      t.embeddingDimensions,
+      t.distanceFunction,
+      t.fingerprintSchemaVersion,
+      t.expiresAt,
+    ),
+  ],
+);
+
+/**
+ * One atomic active-cycle concept reservation (product brief §11 step 8,
+ * §17): the row whose unique key is what makes two concurrent runs — or a
+ * replayed step — unable to select the same concept in one cycle. Check and
+ * reserve is an INSERT that either wins or collides; there is no
+ * check-then-insert window.
+ */
+export const generationNoveltyReservations = pgTable(
+  "generation_novelty_reservations",
+  {
+    id: uuid("id").$type<NoveltyReservationId>().primaryKey().defaultRandom(),
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    generationAttemptId: uuid("generation_attempt_id")
+      .$type<GenerationAttemptId>()
+      .notNull(),
+    /** MR-03's deterministic canonical concept identity, bounded by Zod. */
+    conceptKey: text("concept_key").$type<NoveltyConceptKey>().notNull(),
+    /** The candidate fingerprint the reservation was made for, once measured. */
+    generationFingerprintId: uuid(
+      "generation_fingerprint_id",
+    ).$type<GenerationFingerprintId>(),
+    status: text("status")
+      .$type<NoveltyReservationStatus>()
+      .notNull()
+      .default("reserved"),
+    releasedAt: timestamp("released_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.generationWorkflowId],
+      foreignColumns: [generationWorkflows.id],
+      name: "fk_generation_novelty_reservations_generation_workflow_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationAttemptId],
+      foreignColumns: [generationAttempts.id],
+      name: "fk_generation_novelty_reservations_generation_attempt_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationFingerprintId],
+      foreignColumns: [generationFingerprints.id],
+      name: "fk_generation_novelty_reservations_generation_fingerprint_id",
+    }).onDelete("restrict"),
+    // The atomic claim: one concept, one row, per active cycle — released
+    // rows keep the key, because a concept attempted in this cycle stays
+    // ineligible in this cycle (§15.6).
+    unique("uq_generation_novelty_reservations_concept").on(
+      t.generationWorkflowId,
+      t.conceptKey,
+    ),
+    check(
+      "generation_novelty_reservations_concept_key_check",
+      sql`btrim(${t.conceptKey}) <> ''`,
+    ),
+    check(
+      "generation_novelty_reservations_status_check",
+      sql`${t.status} IN ('reserved', 'released')`,
+    ),
+    check(
+      "generation_novelty_reservations_released_check",
+      sql`(${t.status} = 'released') = (${t.releasedAt} IS NOT NULL)`,
+    ),
+    index("idx_generation_novelty_reservations_attempt").on(
+      t.generationAttemptId,
+    ),
+    index("idx_generation_novelty_reservations_fingerprint").on(
+      t.generationFingerprintId,
+    ),
+  ],
+);
+
+/**
+ * One terminal novelty decision (product brief §15.6, §20): what the policy
+ * engine concluded about a candidate direction or a produced output, under
+ * which versioned policy, with safe evidence. Immutable — a decision that
+ * could be edited is not evidence — and fail-closed by vocabulary: a
+ * provider or comparison failure is `failed_unknown`, never `novel`.
+ */
+export const generationNoveltyDecisions = pgTable(
+  "generation_novelty_decisions",
+  {
+    id: uuid("id").$type<NoveltyDecisionId>().primaryKey().defaultRandom(),
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    generationAttemptId: uuid("generation_attempt_id")
+      .$type<GenerationAttemptId>()
+      .notNull(),
+    stage: text("stage").$type<NoveltyDecisionStage>().notNull(),
+    outcome: text("outcome").$type<NoveltyOutcome>().notNull(),
+    generationPolicyId: uuid("generation_policy_id")
+      .$type<GenerationPolicyId>()
+      .notNull(),
+    /** The reservation this decision created or consumed, when one exists. */
+    noveltyReservationId: uuid(
+      "novelty_reservation_id",
+    ).$type<NoveltyReservationId>(),
+    /** Identifiers and measurements only — never candidate content or keys. */
+    evidence: jsonb("evidence").$type<NoveltyEvidence>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.generationWorkflowId],
+      foreignColumns: [generationWorkflows.id],
+      name: "fk_generation_novelty_decisions_generation_workflow_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationAttemptId],
+      foreignColumns: [generationAttempts.id],
+      name: "fk_generation_novelty_decisions_generation_attempt_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationPolicyId],
+      foreignColumns: [generationPolicies.id],
+      name: "fk_generation_novelty_decisions_generation_policy_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.noveltyReservationId],
+      foreignColumns: [generationNoveltyReservations.id],
+      name: "fk_generation_novelty_decisions_novelty_reservation_id",
+    }).onDelete("restrict"),
+    // One decision per attempt and stage: a replayed evaluation collides with
+    // the decision it already recorded.
+    unique("uq_generation_novelty_decisions_stage").on(
+      t.generationAttemptId,
+      t.stage,
+    ),
+    check(
+      "generation_novelty_decisions_stage_check",
+      sql`${t.stage} IN ('candidate_direction', 'output')`,
+    ),
+    check(
+      "generation_novelty_decisions_outcome_check",
+      sql`${t.outcome} IN ('novel', 'similar_with_disclosure', 'authorized_reuse', 'no_acceptable_candidate', 'failed_unknown')`,
+    ),
+    check(
+      "generation_novelty_decisions_immutable_check",
+      sql`${t.updatedAt} = ${t.createdAt}`,
+    ),
+    index("idx_generation_novelty_decisions_workflow").on(
+      t.generationWorkflowId,
+    ),
+    index("idx_generation_novelty_decisions_reservation").on(
+      t.noveltyReservationId,
+    ),
+  ],
+);
+
+/**
+ * One immutable structured output version (product brief §11 step 11, §12;
+ * §20's `generation_versions`): real reviewable creative with its complete
+ * provenance — exact prompt version, exact model-route version, provider
+ * response, usage — and temporary retention from birth (invariant 1).
+ *
+ * Iteration and retry never overwrite: a new result is a new row (invariant
+ * 5), and `parent_output_id` is the Phase 4 lineage seam. Content and
+ * provenance are write-once by contract; the lifecycle columns (retention,
+ * expiry, deletion) are the one mutable edge, which is why this table — like
+ * `assets`, unlike the representations — carries no whole-row immutability
+ * CHECK.
+ */
+export const generationOutputs = pgTable(
+  "generation_outputs",
+  {
+    id: uuid("id").$type<GenerationOutputId>().primaryKey().defaultRandom(),
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    generationAttemptId: uuid("generation_attempt_id")
+      .$type<GenerationAttemptId>()
+      .notNull(),
+    versionNumber: integer("version_number").notNull(),
+    /** The output this one iterates on — Phase 4's conversational lineage seam. */
+    parentOutputId: uuid("parent_output_id").$type<GenerationOutputId>(),
+    deliverableKind: text("deliverable_kind")
+      .$type<GenerationDeliverableKind>()
+      .notNull(),
+    /**
+     * The structured text content, validated by the shared Zod union. Its
+     * embedded kind is held equal to `deliverable_kind` by the CHECK below;
+     * generated binaries live in `generation_output_files`, never here (§9.1).
+     */
+    content: jsonb("content").$type<GenerationOutputContent>().notNull(),
+    promptVersionId: uuid("prompt_version_id")
+      .$type<PromptVersionId>()
+      .notNull(),
+    modelRouteVersionId: uuid("model_route_version_id")
+      .$type<ModelRouteVersionId>()
+      .notNull(),
+    providerResponseId: text("provider_response_id").notNull(),
+    /** Aggregate token/image usage for producing this version (§12, §4.5). */
+    usage: jsonb("usage").$type<GenerationUsage>().notNull(),
+    /**
+     * `temporary` from birth (invariant 1). Phase 4's explicit promotion is
+     * the only path to `permanent`; Phase 3 writers never set it.
+     */
+    retentionClass: text("retention_class")
+      .$type<AssetRetentionClass>()
+      .notNull()
+      .default("temporary"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    /**
+     * The promotion facts §13 requires beside permanence: when, and by which
+     * human. Present exactly when `retention_class` is `permanent`, so the
+     * only writer of permanence — Phase 4's explicit promotion — is also the
+     * only writer of these, and nothing can be permanent anonymously.
+     */
+    promotedAt: timestamp("promoted_at", { withTimezone: true }),
+    promotedByUserId: uuid("promoted_by_user_id"),
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  // Annotated for the same reason as `generationWorkflows`: the two tables
+  // name each other's columns in their constraint callbacks.
+  (t): PgTableExtraConfigValue[] => [
+    foreignKey({
+      columns: [t.generationWorkflowId],
+      foreignColumns: [generationWorkflows.id],
+      name: "fk_generation_outputs_generation_workflow_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationAttemptId],
+      foreignColumns: [generationAttempts.id],
+      name: "fk_generation_outputs_generation_attempt_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.parentOutputId],
+      foreignColumns: [t.id],
+      name: "fk_generation_outputs_parent_output_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.promptVersionId],
+      foreignColumns: [promptVersions.id],
+      name: "fk_generation_outputs_prompt_version_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.modelRouteVersionId],
+      foreignColumns: [modelRouteVersions.id],
+      name: "fk_generation_outputs_model_route_version_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.promotedByUserId],
+      foreignColumns: [users.id],
+      name: "fk_generation_outputs_promoted_by_user_id",
+    }).onDelete("restrict"),
+    // A child's parent is exactly its workflow's declared parent (Phase 4
+    // plan lead L-1): the lineage the request committed is the lineage the
+    // kernel records, proven rather than trusted. Checked only when a parent
+    // is named.
+    foreignKey({
+      columns: [t.generationWorkflowId, t.parentOutputId],
+      foreignColumns: [
+        generationWorkflows.id,
+        generationWorkflows.parentOutputId,
+      ],
+      name: "fk_generation_outputs_workflow_parent",
+    }).onDelete("restrict"),
+    // Composite targets for Phase 4 rows: an iterating workflow proves its
+    // parent's deliverable kind, and a concept cooldown proves its fingerprint
+    // measured this output's own attempt.
+    unique("uq_generation_outputs_id_deliverable_kind").on(
+      t.id,
+      t.deliverableKind,
+    ),
+    unique("uq_generation_outputs_id_attempt").on(t.id, t.generationAttemptId),
+    // Permanence is granted by a named human at a known time, and only then
+    // (invariants 1 and 2) — the same pairing `assets` holds for approval.
+    check(
+      "generation_outputs_promoted_check",
+      sql`(${t.retentionClass} = 'permanent') = (${t.promotedAt} IS NOT NULL)`,
+    ),
+    check(
+      "generation_outputs_promoted_actor_check",
+      sql`(${t.promotedAt} IS NULL) = (${t.promotedByUserId} IS NULL)`,
+    ),
+    index("idx_generation_outputs_promoted_by").on(t.promotedByUserId),
+    // The workflow's own ordinal version history (§12).
+    unique("uq_generation_outputs_version").on(
+      t.generationWorkflowId,
+      t.versionNumber,
+    ),
+    // One output version per attempt: a replayed persistence step collides
+    // with the row it already wrote.
+    unique("uq_generation_outputs_attempt").on(t.generationAttemptId),
+    // A provider response is stored as at most one output, however many
+    // retries observed it.
+    unique("uq_generation_outputs_provider_response").on(t.providerResponseId),
+    // The composite target `generation_output_files` points at, so a file's
+    // workflow can only ever be its output's workflow.
+    unique("uq_generation_outputs_id_workflow").on(
+      t.id,
+      t.generationWorkflowId,
+    ),
+    check(
+      "generation_outputs_version_number_check",
+      sql`${t.versionNumber} > 0`,
+    ),
+    check(
+      "generation_outputs_not_self_parent_check",
+      sql`${t.parentOutputId} IS NULL OR ${t.parentOutputId} <> ${t.id}`,
+    ),
+    check(
+      "generation_outputs_deliverable_kind_check",
+      sql`${t.deliverableKind} IN ('advertorial', 'creator_brief', 'tof_ad', 'bof_ad')`,
+    ),
+    // The content document and the column agree on what this output is.
+    check(
+      "generation_outputs_content_kind_check",
+      sql`${t.content}->>'deliverableKind' = ${t.deliverableKind}`,
+    ),
+    check(
+      "generation_outputs_provider_response_check",
+      sql`btrim(${t.providerResponseId}) <> ''`,
+    ),
+    check(
+      "generation_outputs_retention_class_check",
+      sql`${t.retentionClass} IN ('temporary', 'permanent')`,
+    ),
+    // Temporary output records its expiry intent from birth; permanence —
+    // Phase 4's explicit grant — clears it. One equality holds both.
+    check(
+      "generation_outputs_retention_expiry_check",
+      sql`(${t.retentionClass} = 'temporary') = (${t.expiresAt} IS NOT NULL)`,
+    ),
+    index("idx_generation_outputs_workflow").on(t.generationWorkflowId),
+    index("idx_generation_outputs_parent").on(t.parentOutputId),
+    index("idx_generation_outputs_prompt_version").on(t.promptVersionId),
+    index("idx_generation_outputs_model_route_version").on(
+      t.modelRouteVersionId,
+    ),
+    // Phase 4's retention sweep reads "what temporary output is still owed
+    // cleanup"; partial, so it stays the size of the live temporary set.
+    index("idx_generation_outputs_expiry")
+      .on(t.expiresAt)
+      .where(sql`${t.deletedAt} IS NULL AND ${t.retentionClass} = 'temporary'`),
+  ],
+);
+
+/**
+ * One generated binary at a private, server-generated pathname (product
+ * brief §14: `generated/{workflowId}/…`, invariant 7). The CHECK re-derives
+ * the whole layout from the row's own identifiers — workflow, then output,
+ * then file, then a safe raster extension — so a file cannot point into
+ * quarantine, another workflow's prefix, or anything the UI must not serve
+ * (invariant 8). A new version is a new pathname; nothing here is ever
+ * overwritten.
+ */
+export const generationOutputFiles = pgTable(
+  "generation_output_files",
+  {
+    id: uuid("id").$type<GenerationOutputFileId>().primaryKey().defaultRandom(),
+    generationOutputId: uuid("generation_output_id")
+      .$type<GenerationOutputId>()
+      .notNull(),
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    kind: text("kind").$type<GenerationOutputFileKind>().notNull(),
+    /** Which ad item (by content array position) this binary belongs to. */
+    itemIndex: integer("item_index"),
+    pathname: text("pathname").$type<GeneratedOutputPathname>().notNull(),
+    contentType: text("content_type")
+      .$type<GenerationOutputFileContentType>()
+      .notNull(),
+    pixelWidth: integer("pixel_width").notNull(),
+    pixelHeight: integer("pixel_height").notNull(),
+    sizeInBytes: bigint("size_in_bytes", { mode: "number" }).notNull(),
+    /** SHA-256 of the stored bytes, for §17's storage reconciliation. */
+    checksumSha256: text("checksum_sha256").$type<Sha256Checksum>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    // Composite on purpose: referential integrity is what proves this file's
+    // workflow is its output's workflow, which the pathname CHECK then pins
+    // into the storage layout.
+    foreignKey({
+      columns: [t.generationOutputId, t.generationWorkflowId],
+      foreignColumns: [
+        generationOutputs.id,
+        generationOutputs.generationWorkflowId,
+      ],
+      name: "fk_generation_output_files_output",
+    }).onDelete("restrict"),
+    unique("uq_generation_output_files_pathname").on(t.pathname),
+    // The composite target a promoted Library asset points at, so an asset
+    // can name only a file of the output it says it came from.
+    unique("uq_generation_output_files_id_output").on(
+      t.id,
+      t.generationOutputId,
+    ),
+    check("generation_output_files_kind_check", sql`${t.kind} IN ('image')`),
+    check(
+      "generation_output_files_item_index_check",
+      sql`${t.itemIndex} IS NULL OR ${t.itemIndex} >= 0`,
+    ),
+    // The whole §14 layout in one rule, derived from the row's own identity.
+    check(
+      "generation_output_files_pathname_check",
+      sql`${t.pathname} ~ ('^generated/' || ${t.generationWorkflowId} || '/' || ${t.generationOutputId} || '/' || ${t.id} || '\\.(jpg|png|webp)$')`,
+    ),
+    // Exactly the safe raster formats the UI may render (invariant 8).
+    check(
+      "generation_output_files_content_type_check",
+      sql`${t.contentType} IN ('image/jpeg', 'image/png', 'image/webp')`,
+    ),
+    check(
+      "generation_output_files_dimensions_check",
+      sql`${t.pixelWidth} > 0 AND ${t.pixelHeight} > 0`,
+    ),
+    check("generation_output_files_size_check", sql`${t.sizeInBytes} > 0`),
+    check(
+      "generation_output_files_checksum_check",
+      sql`${t.checksumSha256} ~ '^[0-9a-f]{64}$'`,
+    ),
+    // The ORM refreshes updated_at on every UPDATE, so this rejects mutation
+    // through the application path; lifecycle lives on the owning output.
+    check(
+      "generation_output_files_immutable_check",
+      sql`${t.updatedAt} = ${t.createdAt}`,
+    ),
+    index("idx_generation_output_files_output").on(t.generationOutputId),
+    index("idx_generation_output_files_workflow").on(t.generationWorkflowId),
+  ],
+);
+
+/**
+ * One immutable receipt written before a generated binary can reach Blob.
+ * Provider calls may finish one item at a time, while the accepted output and
+ * its file rows commit only after the complete request succeeds. This receipt
+ * closes that external-write window: every pathname that might exist is
+ * durably discoverable with its exact checksum and temporary expiry even when
+ * a later image or the final output transaction fails.
+ *
+ * `generation_output_id` deliberately has no foreign key here because the
+ * receipt must predate that output row. A successful output file repeats the
+ * deterministic ID and pathname. Phase 4 retention reconciliation consumes
+ * due receipts, joining a successful output when one exists so a later
+ * permanent promotion remains authoritative.
+ */
+export const generationOutputFileWriteIntents = pgTable(
+  "generation_output_file_write_intents",
+  {
+    id: uuid("id").$type<GenerationOutputFileId>().primaryKey(),
+    generationOutputId: uuid("generation_output_id")
+      .$type<GenerationOutputId>()
+      .notNull(),
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    generationAttemptId: uuid("generation_attempt_id")
+      .$type<GenerationAttemptId>()
+      .notNull(),
+    itemIndex: integer("item_index").notNull(),
+    pathname: text("pathname").$type<GeneratedOutputPathname>().notNull(),
+    contentType: text("content_type")
+      .$type<GenerationOutputFileContentType>()
+      .notNull(),
+    pixelWidth: integer("pixel_width").notNull(),
+    pixelHeight: integer("pixel_height").notNull(),
+    sizeInBytes: bigint("size_in_bytes", { mode: "number" }).notNull(),
+    checksumSha256: text("checksum_sha256").$type<Sha256Checksum>().notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.generationWorkflowId],
+      foreignColumns: [generationWorkflows.id],
+      name: "fk_generation_output_file_write_intents_workflow_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationAttemptId, t.generationWorkflowId],
+      foreignColumns: [
+        generationAttempts.id,
+        generationAttempts.generationWorkflowId,
+      ],
+      name: "fk_generation_output_file_write_intents_attempt_workflow",
+    }).onDelete("restrict"),
+    unique("uq_generation_output_file_write_intents_output_item").on(
+      t.generationOutputId,
+      t.itemIndex,
+    ),
+    unique("uq_generation_output_file_write_intents_pathname").on(t.pathname),
+    check(
+      "generation_output_file_write_intents_item_index_check",
+      sql`${t.itemIndex} >= 0`,
+    ),
+    check(
+      "generation_output_file_write_intents_pathname_check",
+      sql`${t.pathname} ~ ('^generated/' || ${t.generationWorkflowId} || '/' || ${t.generationOutputId} || '/' || ${t.id} || '\\.(jpg|png|webp)$')`,
+    ),
+    check(
+      "generation_output_file_write_intents_content_type_check",
+      sql`${t.contentType} IN ('image/jpeg', 'image/png', 'image/webp')`,
+    ),
+    check(
+      "generation_output_file_write_intents_dimensions_check",
+      sql`${t.pixelWidth} > 0 AND ${t.pixelHeight} > 0`,
+    ),
+    check(
+      "generation_output_file_write_intents_size_check",
+      sql`${t.sizeInBytes} > 0`,
+    ),
+    check(
+      "generation_output_file_write_intents_checksum_check",
+      sql`${t.checksumSha256} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      "generation_output_file_write_intents_expiry_check",
+      sql`${t.expiresAt} > ${t.createdAt}`,
+    ),
+    check(
+      "generation_output_file_write_intents_immutable_check",
+      sql`${t.updatedAt} = ${t.createdAt}`,
+    ),
+    index("idx_generation_output_file_write_intents_workflow").on(
+      t.generationWorkflowId,
+    ),
+    index("idx_generation_output_file_write_intents_attempt").on(
+      t.generationAttemptId,
+    ),
+    index("idx_generation_output_file_write_intents_expiry").on(t.expiresAt),
+  ],
+);
+
+/**
+ * One keyed, one-way exact-copy hash (product brief §13, §20): the equality
+ * signal that outlives the output and its semantic fingerprint, under
+ * exactly one comparison cohort. Never raw canonical content, never a
+ * retrieval key, and the hash key stays in the application's secret boundary
+ * — this row can name the cohort that knows how it was computed, and nothing
+ * more.
+ *
+ * Expiry DELETEs the row (Phase 4's sweep) and audits that coverage ended;
+ * there is deliberately no `deleted_at`, because a soft-deleted hash would be
+ * a hash the application still holds after claiming it does not.
+ */
+export const generationExactCopyHashes = pgTable(
+  "generation_exact_copy_hashes",
+  {
+    id: uuid("id").$type<ExactCopyHashId>().primaryKey().defaultRandom(),
+    exactCopyCohortId: uuid("exact_copy_cohort_id")
+      .$type<ExactCopyCohortId>()
+      .notNull(),
+    generationOutputId: uuid("generation_output_id")
+      .$type<GenerationOutputId>()
+      .notNull(),
+    hashValue: text("hash_value").$type<ExactCopyHashValue>().notNull(),
+    generationPolicyId: uuid("generation_policy_id")
+      .$type<GenerationPolicyId>()
+      .notNull(),
+    /** The independent exact-copy protection lifetime (§13) — not the fingerprint's. */
+    protectedUntil: timestamp("protected_until", {
+      withTimezone: true,
+    }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.exactCopyCohortId],
+      foreignColumns: [exactCopyCohorts.id],
+      name: "fk_generation_exact_copy_hashes_exact_copy_cohort_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationOutputId],
+      foreignColumns: [generationOutputs.id],
+      name: "fk_generation_exact_copy_hashes_generation_output_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationPolicyId],
+      foreignColumns: [generationPolicies.id],
+      name: "fk_generation_exact_copy_hashes_generation_policy_id",
+    }).onDelete("restrict"),
+    // One hash per output per cohort: rotation fans a candidate out across
+    // cohorts, not the same cohort twice.
+    unique("uq_generation_exact_copy_hashes_owner").on(
+      t.exactCopyCohortId,
+      t.generationOutputId,
+    ),
+    check(
+      "generation_exact_copy_hashes_value_check",
+      sql`${t.hashValue} ~ '^[0-9a-f]{32,128}$'`,
+    ),
+    check(
+      "generation_exact_copy_hashes_immutable_check",
+      sql`${t.updatedAt} = ${t.createdAt}`,
+    ),
+    // The equality lookup: candidates are compared only with hashes from the
+    // same cohort — a match across cohorts is not defined (§13). Not unique:
+    // an authorized reuse is two outputs sharing one hash, legitimately.
+    index("idx_generation_exact_copy_hashes_equality").on(
+      t.exactCopyCohortId,
+      t.hashValue,
+    ),
+    index("idx_generation_exact_copy_hashes_output").on(t.generationOutputId),
+    // Phase 4's expiry sweep reads "what protection is ending".
+    index("idx_generation_exact_copy_hashes_expiry").on(t.protectedUntil),
+  ],
+);
+
+/**
+ * One provider mutation, durable before the network call begins (plan
+ * initiative invariants; the same contract as the Phase 2 projection
+ * operations ledger). The app-owned deterministic step operation ID is the
+ * idempotency identity MR-01 settled: a replayed step re-finds its row
+ * instead of paying for a second generation, and this ledger is also §20's
+ * `usage_records` — response identifiers and usage land here per call
+ * (§11 step 10).
+ */
+export const generationProviderOperations = pgTable(
+  "generation_provider_operations",
+  {
+    id: uuid("id")
+      .$type<GenerationProviderOperationId>()
+      .primaryKey()
+      .defaultRandom(),
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    /** NULL for workflow-scoped calls that precede any attempt. */
+    generationAttemptId: uuid(
+      "generation_attempt_id",
+    ).$type<GenerationAttemptId>(),
+    /** MR-01's deterministic app-owned step operation identity. */
+    operationId: text("operation_id")
+      .$type<WorkflowStepOperationId>()
+      .notNull(),
+    kind: text("kind").$type<GenerationProviderOperationKind>().notNull(),
+    status: text("status")
+      .$type<GenerationProviderOperationStatus>()
+      .notNull()
+      .default("pending"),
+    modelRouteVersionId: uuid("model_route_version_id")
+      .$type<ModelRouteVersionId>()
+      .notNull(),
+    /**
+     * Hash of every governed authority/input fact resolved for this kernel
+     * execution. A retry may reuse an operation only under the exact same
+     * prompt, policy, routes, rules, context, and source lineage.
+     */
+    executionAuthorityHash: text("execution_authority_hash")
+      .$type<Sha256Checksum>()
+      .notNull()
+      .default(sql`repeat('0', 64)`),
+    providerResponseId: text("provider_response_id"),
+    usage: jsonb("usage").$type<GenerationUsage>(),
+    /** Validated replay material; image bytes remain in private Blob. */
+    result: jsonb("result").$type<GenerationProviderOperationResult>(),
+    /** Authored-safe classification only; provider messages never persist. */
+    lastErrorCode: text("last_error_code"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.generationWorkflowId],
+      foreignColumns: [generationWorkflows.id],
+      name: "fk_generation_provider_operations_generation_workflow_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationAttemptId],
+      foreignColumns: [generationAttempts.id],
+      name: "fk_generation_provider_operations_generation_attempt_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.modelRouteVersionId],
+      foreignColumns: [modelRouteVersions.id],
+      name: "fk_generation_provider_operations_model_route_version_id",
+    }).onDelete("restrict"),
+    // The constraint that makes "at most one billable effect per logical
+    // step" true no matter how many replays race the same operation.
+    unique("uq_generation_provider_operations_operation_id").on(t.operationId),
+    // Mirrors `workflowStepOperationIdSchema`, which accepts either UUID
+    // casing — hence `~*`.
+    check(
+      "generation_provider_operations_operation_id_check",
+      sql`${t.operationId} ~* '^workflow-step:v1:outbox:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:[^:]+$'`,
+    ),
+    check(
+      "generation_provider_operations_kind_check",
+      sql`${t.kind} IN ('text_generation', 'image_generation', 'embedding', 'judge')`,
+    ),
+    check(
+      "generation_provider_operations_status_check",
+      sql`${t.status} IN ('pending', 'succeeded', 'failed')`,
+    ),
+    // A success names what the provider returned and what it cost; §11 step
+    // 10 is a database rule, not a logging aspiration.
+    check(
+      "generation_provider_operations_success_check",
+      sql`${t.status} <> 'succeeded' OR (${t.providerResponseId} IS NOT NULL AND ${t.usage} IS NOT NULL AND ${t.result} IS NOT NULL)`,
+    ),
+    check(
+      "generation_provider_operations_result_check",
+      sql`${t.status} = 'succeeded' OR ${t.result} IS NULL`,
+    ),
+    check(
+      "generation_provider_operations_response_check",
+      sql`${t.providerResponseId} IS NULL OR btrim(${t.providerResponseId}) <> ''`,
+    ),
+    check(
+      "generation_provider_operations_authority_hash_check",
+      sql`${t.executionAuthorityHash} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      "generation_provider_operations_failure_check",
+      sql`(${t.status} = 'failed') = (${t.lastErrorCode} IS NOT NULL)`,
+    ),
+    check(
+      "generation_provider_operations_error_code_check",
+      sql`${t.lastErrorCode} IS NULL OR ${t.lastErrorCode} ~ '^[a-z][a-z0-9_]*$'`,
+    ),
+    index("idx_generation_provider_operations_workflow").on(
+      t.generationWorkflowId,
+    ),
+    index("idx_generation_provider_operations_attempt").on(
+      t.generationAttemptId,
+    ),
+    index("idx_generation_provider_operations_model_route_version").on(
+      t.modelRouteVersionId,
+    ),
+  ],
+);
+
+/**
+ * ————————————————————————————————————————————————————————————————————————
+ * Phase 4: iteration and governance (product brief §6.6, §6.7, §12, §13,
+ * §17, §20; plan MR-01).
+ *
+ * The facts every later Phase 4 step reads, frozen here before any of them
+ * ships: which immutable output version was asked to be judged and what was
+ * decided (`approvals`); which decided concept is avoided for how long, and
+ * through which retained fingerprint (`generation_concept_cooldowns`); which
+ * intentional revisit an authorized person allowed, for one run, once
+ * (`generation_reuse_authorizations`); and which final package was cut from
+ * which approved version, to which private pathname, until when (`exports`).
+ * Iteration intent and promotion facts live on the Phase 3 rows they
+ * describe — `generation_workflows.parent_output_id` and
+ * `iteration_feedback`, `generation_outputs.promoted_at` and
+ * `promoted_by_user_id`, `assets.generated_from_*` — rather than in new
+ * tables. No route, page, or action reads any of this yet; the MRs that do
+ * may not change it, so a correction merges serially first.
+ */
+
+/**
+ * One request that one immutable output version be judged, and the one
+ * human decision it receives (product brief §6.6, §13 `generated temporary
+ * -> approved final`, §17, §20's `approvals`). The version is never touched:
+ * approval changes nothing about the output's content, files, retention, or
+ * indexing (invariant 2) — it is a fact *about* the version, read by
+ * promotion, export, and creative memory as the one answer to "was this
+ * exact version approved".
+ *
+ * Postgres holds the states: one open request per version, one decision per
+ * version ever, and a decided row that names its decider. The transition —
+ * requested to approved or rejected, never back — is the writer's, guarded
+ * by the expected current value, and a decision referenced by a cooldown is
+ * pinned by that key so it can never be rewritten. §17's "store the decision
+ * before anything acts on it" is the row's whole reason to exist.
+ */
+export const approvals = pgTable(
+  "approvals",
+  {
+    id: uuid("id").$type<ApprovalId>().primaryKey().defaultRandom(),
+    generationOutputId: uuid("generation_output_id")
+      .$type<GenerationOutputId>()
+      .notNull(),
+    /**
+     * The output's own workflow, repeated so the Workflow Center's approval
+     * facet is one join on the row it already reads (plan lead L-8) and held
+     * true by the composite key below.
+     */
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    status: text("status")
+      .$type<ApprovalStatus>()
+      .notNull()
+      .default("requested"),
+    requestedByUserId: uuid("requested_by_user_id").notNull(),
+    decidedByUserId: uuid("decided_by_user_id"),
+    decidedAt: timestamp("decided_at", { withTimezone: true }),
+    /**
+     * The reviewer's words: required to reject, because rejection feedback is
+     * the creator's next iteration input (§6.6, §12); optional to approve;
+     * never blank; absent while the request is open.
+     */
+    feedback: text("feedback"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    // Composite on purpose: referential integrity is what proves the approval's
+    // workflow is its output's workflow.
+    foreignKey({
+      columns: [t.generationOutputId, t.generationWorkflowId],
+      foreignColumns: [
+        generationOutputs.id,
+        generationOutputs.generationWorkflowId,
+      ],
+      name: "fk_approvals_output_workflow",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.requestedByUserId],
+      foreignColumns: [users.id],
+      name: "fk_approvals_requested_by_user_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.decidedByUserId],
+      foreignColumns: [users.id],
+      name: "fk_approvals_decided_by_user_id",
+    }).onDelete("restrict"),
+    // One open request per version, and one decision per version, ever. A
+    // version whose decision is unwelcome is iterated, not re-judged.
+    uniqueIndex("uq_approvals_open")
+      .on(t.generationOutputId)
+      .where(sql`${t.status} = 'requested'`),
+    uniqueIndex("uq_approvals_decided")
+      .on(t.generationOutputId)
+      .where(sql`${t.status} IN ('approved', 'rejected')`),
+    // The composite target a concept cooldown points at: a cooldown's outcome
+    // is its approval's status, for its approval's output — and once pointed
+    // at, that status can never change.
+    unique("uq_approvals_id_output_status").on(
+      t.id,
+      t.generationOutputId,
+      t.status,
+    ),
+    check(
+      "approvals_status_check",
+      sql`${t.status} IN ('requested', 'approved', 'rejected')`,
+    ),
+    // A decided row says when, and whoever says when says who; an open row
+    // says neither. Two equalities, so no half-decision is representable.
+    check(
+      "approvals_decided_check",
+      sql`(${t.status} IN ('approved', 'rejected')) = (${t.decidedAt} IS NOT NULL)`,
+    ),
+    check(
+      "approvals_decider_check",
+      sql`(${t.decidedAt} IS NULL) = (${t.decidedByUserId} IS NULL)`,
+    ),
+    // A rejection has to say why, and an open request has nothing to say yet.
+    check(
+      "approvals_feedback_check",
+      sql`(${t.status} <> 'rejected' OR ${t.feedback} IS NOT NULL) AND (${t.status} <> 'requested' OR ${t.feedback} IS NULL)`,
+    ),
+    check(
+      "approvals_feedback_blank_check",
+      sql`${t.feedback} IS NULL OR btrim(${t.feedback}) <> ''`,
+    ),
+    index("idx_approvals_output").on(t.generationOutputId),
+    index("idx_approvals_workflow").on(t.generationWorkflowId),
+    index("idx_approvals_requested_by").on(t.requestedByUserId),
+    index("idx_approvals_decided_by").on(t.decidedByUserId),
+    // The reviewer queue reads "what is waiting, oldest first"; partial, so it
+    // stays the size of the open set rather than the history.
+    index("idx_approvals_queue")
+      .on(t.createdAt)
+      .where(sql`${t.status} = 'requested'`),
+  ],
+);
+
+/**
+ * One avoidance cooldown a human outcome places on a concept (product brief
+ * §12, §13, §15.6; §20's "human outcome and cooldown state"). Plan lead L-3
+ * put it here rather than on the fingerprint — whose row is immutable and
+ * measured before any human saw the output — or on the approval, whose
+ * record of what was decided should not be rewritten by a sweep.
+ *
+ * The row names everything §13 requires a generation-history restriction to
+ * name: the decision that caused it, the exact output and attempt it is
+ * about, the one retained fingerprint that enforces it, the versioned policy
+ * whose window applied, and when the claim ends. Two composite keys make the
+ * naming true rather than asserted, and one CHECK holds the brief's central
+ * rule — a cooldown never outlives the fingerprint that enforces it. The
+ * writer shortens a promised window to the fingerprint's expiry and audits
+ * that it did; the sweep deletes the row with the fingerprint and audits the
+ * end. There is no `deleted_at`: a cooldown the application still held after
+ * claiming it had ended would be the lie §13 forbids.
+ */
+export const generationConceptCooldowns = pgTable(
+  "generation_concept_cooldowns",
+  {
+    id: uuid("id").$type<ConceptCooldownId>().primaryKey().defaultRandom(),
+    approvalId: uuid("approval_id").$type<ApprovalId>().notNull(),
+    generationOutputId: uuid("generation_output_id")
+      .$type<GenerationOutputId>()
+      .notNull(),
+    generationAttemptId: uuid("generation_attempt_id")
+      .$type<GenerationAttemptId>()
+      .notNull(),
+    /** The human outcome, held equal to the approval's status by the composite key. */
+    outcome: text("outcome").$type<ConceptOutcome>().notNull(),
+    /** The one retained representation that enforces this cooldown (§13). */
+    generationFingerprintId: uuid("generation_fingerprint_id")
+      .$type<GenerationFingerprintId>()
+      .notNull(),
+    /** That fingerprint's own retention end, copied so Postgres can hold the bound below. */
+    fingerprintExpiresAt: timestamp("fingerprint_expires_at", {
+      withTimezone: true,
+    }).notNull(),
+    /** The versioned policy whose per-outcome window set `cooldown_until`. */
+    generationPolicyId: uuid("generation_policy_id")
+      .$type<GenerationPolicyId>()
+      .notNull(),
+    cooldownUntil: timestamp("cooldown_until", {
+      withTimezone: true,
+    }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    // The decision this cooldown came from — and, through the same key, the
+    // fact that its outcome is that decision and its output is that
+    // decision's output. NO ACTION on update, so a decided status a cooldown
+    // depends on can never be rewritten.
+    foreignKey({
+      columns: [t.approvalId, t.generationOutputId, t.outcome],
+      foreignColumns: [
+        approvals.id,
+        approvals.generationOutputId,
+        approvals.status,
+      ],
+      name: "fk_generation_concept_cooldowns_approval",
+    }).onDelete("restrict"),
+    // The attempt named here is the attempt that produced the output.
+    foreignKey({
+      columns: [t.generationOutputId, t.generationAttemptId],
+      foreignColumns: [
+        generationOutputs.id,
+        generationOutputs.generationAttemptId,
+      ],
+      name: "fk_generation_concept_cooldowns_output_attempt",
+    }).onDelete("restrict"),
+    // The fingerprint named here measured that same attempt, and the expiry
+    // copied here is that fingerprint's real, immutable expiry.
+    foreignKey({
+      columns: [
+        t.generationFingerprintId,
+        t.generationAttemptId,
+        t.fingerprintExpiresAt,
+      ],
+      foreignColumns: [
+        generationFingerprints.id,
+        generationFingerprints.generationAttemptId,
+        generationFingerprints.expiresAt,
+      ],
+      name: "fk_generation_concept_cooldowns_fingerprint",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.generationPolicyId],
+      foreignColumns: [generationPolicies.id],
+      name: "fk_generation_concept_cooldowns_generation_policy_id",
+    }).onDelete("restrict"),
+    // One decision, one cooldown.
+    unique("uq_generation_concept_cooldowns_approval").on(t.approvalId),
+    check(
+      "generation_concept_cooldowns_outcome_check",
+      sql`${t.outcome} IN ('approved', 'rejected')`,
+    ),
+    // A window that has already ended is not a cooldown; a zero-day policy
+    // writes no row.
+    check(
+      "generation_concept_cooldowns_window_check",
+      sql`${t.cooldownUntil} > ${t.createdAt}`,
+    ),
+    // §13 as a database rule: a cooldown never outlives the fingerprint that
+    // enforces it.
+    check(
+      "generation_concept_cooldowns_fingerprint_bound_check",
+      sql`${t.cooldownUntil} <= ${t.fingerprintExpiresAt}`,
+    ),
+    check(
+      "generation_concept_cooldowns_immutable_check",
+      sql`${t.updatedAt} = ${t.createdAt}`,
+    ),
+    // "Which cooldowns are active" for the historical search and the sweep.
+    index("idx_generation_concept_cooldowns_active").on(t.cooldownUntil),
+    index("idx_generation_concept_cooldowns_output").on(t.generationOutputId),
+    index("idx_generation_concept_cooldowns_fingerprint").on(
+      t.generationFingerprintId,
+    ),
+    index("idx_generation_concept_cooldowns_policy").on(t.generationPolicyId),
+  ],
+);
+
+/**
+ * One explicit, audited permission to revisit a prior concept in one target
+ * run (product brief §12, §13, §15.6; §20's "reservations or authorized
+ * reuse"). Never a standing bypass: it names one prior output version and
+ * one workflow, is granted before that workflow launches, and is spent by
+ * exactly one attempt inside it. Whether it also covers an exact copy is its
+ * own recorded decision, because exact-copy protection has its own lifetime
+ * and §13 requires its own audited bypass. The reason stays on this row; the
+ * audit history says which row.
+ */
+export const generationReuseAuthorizations = pgTable(
+  "generation_reuse_authorizations",
+  {
+    id: uuid("id").$type<ReuseAuthorizationId>().primaryKey().defaultRandom(),
+    /** The target run, authorized before its launch. */
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    /** The prior concept being revisited: one immutable output version. */
+    priorOutputId: uuid("prior_output_id")
+      .$type<GenerationOutputId>()
+      .notNull(),
+    authorizedByUserId: uuid("authorized_by_user_id").notNull(),
+    /** Whether this decision also permits an exact copy of the prior output (§13). */
+    permitsExactCopy: boolean("permits_exact_copy").notNull().default(false),
+    reason: text("reason").notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    /** The attempt that spent it — once, and only inside the target run. */
+    consumedByAttemptId: uuid(
+      "consumed_by_attempt_id",
+    ).$type<GenerationAttemptId>(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.generationWorkflowId],
+      foreignColumns: [generationWorkflows.id],
+      name: "fk_generation_reuse_authorizations_generation_workflow_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.priorOutputId],
+      foreignColumns: [generationOutputs.id],
+      name: "fk_generation_reuse_authorizations_prior_output_id",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.authorizedByUserId],
+      foreignColumns: [users.id],
+      name: "fk_generation_reuse_authorizations_authorized_by_user_id",
+    }).onDelete("restrict"),
+    // The consuming attempt belongs to the target run, proven through the
+    // attempt's composite identity.
+    foreignKey({
+      columns: [t.consumedByAttemptId, t.generationWorkflowId],
+      foreignColumns: [
+        generationAttempts.id,
+        generationAttempts.generationWorkflowId,
+      ],
+      name: "fk_generation_reuse_authorizations_consumed_attempt",
+    }).onDelete("restrict"),
+    // One authorization per prior concept per target run: a second grant for
+    // the same pair collides with the first instead of widening it.
+    unique("uq_generation_reuse_authorizations_target").on(
+      t.generationWorkflowId,
+      t.priorOutputId,
+    ),
+    check(
+      "generation_reuse_authorizations_reason_check",
+      sql`btrim(${t.reason}) <> ''`,
+    ),
+    // Spent means spent by a named attempt at a known time, or not at all.
+    check(
+      "generation_reuse_authorizations_consumed_check",
+      sql`(${t.consumedAt} IS NULL) = (${t.consumedByAttemptId} IS NULL)`,
+    ),
+    index("idx_generation_reuse_authorizations_prior_output").on(
+      t.priorOutputId,
+    ),
+    index("idx_generation_reuse_authorizations_authorized_by").on(
+      t.authorizedByUserId,
+    ),
+    index("idx_generation_reuse_authorizations_consumed_attempt").on(
+      t.consumedByAttemptId,
+    ),
+  ],
+);
+
+/**
+ * One final package cut from one approved output version (product brief
+ * §6.7, §13 finalization, §14 `exports/{exportId}/`, §17, §20's `exports`).
+ * The row is the write intent: it exists with its server-generated pathname
+ * and its expiry before any byte is written, so a package that never
+ * finished is still a discoverable fact for reconciliation, and the
+ * pathname CHECK re-derives §14's layout from the row's own id so no export
+ * can point into another's prefix or into `generated/`.
+ *
+ * Exports are temporary, always: `expires_at` is NOT NULL and comes from the
+ * versioned policy's export window. Downloads are not rows — each is an
+ * exact-path, short-lived grant and its own audit record (§6.7, invariant
+ * 7). Deletion is `deleted_at`, so a swept package still reads as "there was
+ * an export here" for the history that names it.
+ */
+export const exportPackages = pgTable(
+  "exports",
+  {
+    id: uuid("id").$type<ExportId>().primaryKey().defaultRandom(),
+    generationOutputId: uuid("generation_output_id")
+      .$type<GenerationOutputId>()
+      .notNull(),
+    generationWorkflowId: uuid("generation_workflow_id")
+      .$type<GenerationWorkflowId>()
+      .notNull(),
+    requestedByUserId: uuid("requested_by_user_id").notNull(),
+    /** The packaging lane, as configuration names it (§27.7). */
+    format: text("format").$type<ExportFormatKey>().notNull(),
+    /** The versioned layout that lane produced — same spelling as every governed version. */
+    formatVersion: text("format_version").$type<ConfigVersionLabel>().notNull(),
+    status: text("status").$type<ExportStatus>().notNull().default("pending"),
+    pathname: text("pathname").$type<ExportPathname>().notNull(),
+    contentType: text("content_type").$type<ExportContentType>().notNull(),
+    sizeInBytes: bigint("size_in_bytes", { mode: "number" }),
+    /** SHA-256 of the written package, for §17's storage reconciliation. */
+    checksumSha256: text("checksum_sha256").$type<Sha256Checksum>(),
+    /** Authored-safe classification only; never a provider or store message. */
+    errorCode: text("error_code"),
+    /** From the versioned policy's export window at request time (§27.2). */
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    readyAt: timestamp("ready_at", { withTimezone: true }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => sql`now()`),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.generationOutputId, t.generationWorkflowId],
+      foreignColumns: [
+        generationOutputs.id,
+        generationOutputs.generationWorkflowId,
+      ],
+      name: "fk_exports_output_workflow",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.requestedByUserId],
+      foreignColumns: [users.id],
+      name: "fk_exports_requested_by_user_id",
+    }).onDelete("restrict"),
+    unique("uq_exports_pathname").on(t.pathname),
+    // Mirrors the Zod format keys and version labels in app/schemas/export.ts.
+    check("exports_format_check", sql`${t.format} ~ '^[a-z][a-z0-9_]*$'`),
+    check(
+      "exports_format_version_check",
+      sql`${t.formatVersion} ~ '^[a-z0-9][a-z0-9._-]*$'`,
+    ),
+    check(
+      "exports_status_check",
+      sql`${t.status} IN ('pending', 'ready', 'failed')`,
+    ),
+    // The whole §14 layout in one rule, derived from the row's own identity.
+    check(
+      "exports_pathname_check",
+      sql`${t.pathname} ~ ('^exports/' || ${t.id} || '/package\\.[a-z0-9]{1,10}$')`,
+    ),
+    check(
+      "exports_content_type_check",
+      sql`${t.contentType} ~ '^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$'`,
+    ),
+    // A ready package is verified: it knows when, what it hashes to, and how
+    // large it is — and nothing else may claim any of those.
+    check(
+      "exports_ready_check",
+      sql`(${t.status} = 'ready') = (${t.readyAt} IS NOT NULL AND ${t.checksumSha256} IS NOT NULL AND ${t.sizeInBytes} IS NOT NULL)`,
+    ),
+    check(
+      "exports_ready_facts_check",
+      sql`${t.status} = 'ready' OR (${t.readyAt} IS NULL AND ${t.checksumSha256} IS NULL AND ${t.sizeInBytes} IS NULL)`,
+    ),
+    // A failure has to say why, and only a failure may say why.
+    check(
+      "exports_failure_check",
+      sql`(${t.status} = 'failed') = (${t.errorCode} IS NOT NULL)`,
+    ),
+    check(
+      "exports_error_code_check",
+      sql`${t.errorCode} IS NULL OR ${t.errorCode} ~ '^[a-z][a-z0-9_]*$'`,
+    ),
+    check(
+      "exports_checksum_check",
+      sql`${t.checksumSha256} IS NULL OR ${t.checksumSha256} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      "exports_size_check",
+      sql`${t.sizeInBytes} IS NULL OR ${t.sizeInBytes} > 0`,
+    ),
+    check("exports_expiry_check", sql`${t.expiresAt} > ${t.createdAt}`),
+    index("idx_exports_output").on(t.generationOutputId),
+    index("idx_exports_workflow").on(t.generationWorkflowId),
+    index("idx_exports_requested_by").on(t.requestedByUserId),
+    // The retention sweep reads "what export is still owed cleanup"; partial,
+    // so it stays the size of the live set.
+    index("idx_exports_expiry")
+      .on(t.expiresAt)
+      .where(sql`${t.deletedAt} IS NULL`),
+    // Reconciliation reads "what package was promised and never verified".
+    index("idx_exports_pending")
+      .on(t.createdAt)
+      .where(sql`${t.status} = 'pending'`),
+  ],
+);
